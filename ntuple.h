@@ -11,13 +11,21 @@
 #define NTUPLE_STAGES 5
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NTUPLE_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define NTUPLE_ALWAYS_INLINE inline
+#endif
+
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "board.h"
@@ -85,6 +93,7 @@ struct Network {
 
     Network() {
         build_symmetries();
+        check_fast_symmetries();
         w.assign(size_t(N_STAGES) * STAGE_SIZE, 0.0f);
         for (auto& u : stage_updates) u.store(0);
     }
@@ -131,15 +140,86 @@ struct Network {
         return idx;
     }
 
-    inline float value(Board b) const {
-        const float* base = &w[size_t(stage_of(b)) * STAGE_SIZE];
-        float sum = 0.0f;
-        for (int p = 0; p < N_PATTERNS; ++p) {
-            const float* table = base + size_t(p) * TABLE_SIZE;
-            for (int q = 0; q < N_SYMMETRY; ++q)
-                sum += table[index(b, p, q)];
-        }
+    static inline Board mirror_rows(Board x) {
+        x = ((x & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+        return ((x & 0x00FF00FF00FF00FFULL) << 8) | ((x >> 8) & 0x00FF00FF00FF00FFULL);
+    }
+    static inline Board reverse_rows(Board x) {
+        x = (x << 32) | (x >> 32);
+        return ((x & 0x0000FFFF0000FFFFULL) << 16) | ((x >> 16) & 0x0000FFFF0000FFFFULL);
+    }
+
+    static inline void symmetries(Board b, Board* sb) {
+        const Board t  = transpose(b);
+        const Board bv = reverse_rows(b);
+        const Board tv = reverse_rows(t);
+        sb[0] = b;
+        sb[1] = tv;
+        sb[2] = mirror_rows(bv);
+        sb[3] = mirror_rows(t);
+        sb[4] = mirror_rows(b);
+        sb[5] = mirror_rows(tv);
+        sb[6] = bv;
+        sb[7] = t;
+    }
+
+    template <int P, size_t... K>
+    static inline uint32_t window_of(Board x, std::index_sequence<K...>) {
+        return (uint32_t(0) | ... |
+                (uint32_t((x >> (4 * PATTERNS[P][K])) & 0xF) << (4 * K)));
+    }
+    template <int P>
+    static inline uint32_t window(Board x) {
+        return window_of<P>(x, std::make_index_sequence<PATTERN_LEN>{});
+    }
+
+    template <int P, size_t... Q>
+    static NTUPLE_ALWAYS_INLINE float add_syms(const float* table, const Board* sb,
+                                               float sum, std::index_sequence<Q...>) {
+        ((sum += table[window<P>(sb[Q])]), ...);
         return sum;
+    }
+    template <size_t... P>
+    static NTUPLE_ALWAYS_INLINE float add_patterns(const float* base, const Board* sb,
+                                                   std::index_sequence<P...>) {
+        float sum = 0.0f;
+        ((sum = add_syms<int(P)>(base + P * TABLE_SIZE, sb, sum,
+                                 std::make_index_sequence<N_SYMMETRY>{})), ...);
+        return sum;
+    }
+
+    inline float value(Board b) const {
+        Board sb[N_SYMMETRY];
+        symmetries(b, sb);
+        const float* base = w.data() + size_t(stage_of(b)) * STAGE_SIZE;
+        return add_patterns(base, sb, std::make_index_sequence<N_PATTERNS>{});
+    }
+
+    void check_fast_symmetries() const {
+        Board marker = 0;
+        for (int i = 0; i < 16; ++i) marker |= Board(i) << (4 * i);
+        Board sb[N_SYMMETRY];
+        symmetries(marker, sb);
+        uint32_t got[N_PATTERNS][N_SYMMETRY];
+        fill_windows(sb, &got[0][0], std::make_index_sequence<N_PATTERNS>{});
+        for (int p = 0; p < N_PATTERNS; ++p)
+            for (int q = 0; q < N_SYMMETRY; ++q)
+                if (got[p][q] != index(marker, p, q)) {
+                    std::fprintf(stderr,
+                                 "ntuple: symmetry table mismatch at p=%d q=%d "
+                                 "(%u vs %u), the fast path in value() assumes the "
+                                 "q ordering built by build_symmetries()\n",
+                                 p, q, got[p][q], index(marker, p, q));
+                    std::abort();
+                }
+    }
+    template <size_t... P>
+    static void fill_windows(const Board* sb, uint32_t* out, std::index_sequence<P...>) {
+        ((fill_one<int(P)>(sb, out + P * N_SYMMETRY)), ...);
+    }
+    template <int P>
+    static void fill_one(const Board* sb, uint32_t* out) {
+        for (int q = 0; q < N_SYMMETRY; ++q) out[q] = window<P>(sb[q]);
     }
 
     inline void ensure_seeded(int st) {
@@ -163,9 +243,12 @@ struct Network {
         size_t off = size_t(st) * STAGE_SIZE;
 
         uint32_t idx[N_PATTERNS][N_SYMMETRY];
+        Board sb[N_SYMMETRY];
+        symmetries(b, sb);
+        fill_windows(sb, &idx[0][0], std::make_index_sequence<N_PATTERNS>{});
+
         int coeff_sq = 0;
         for (int p = 0; p < N_PATTERNS; ++p) {
-            for (int q = 0; q < N_SYMMETRY; ++q) idx[p][q] = index(b, p, q);
             for (int q = 0; q < N_SYMMETRY; ++q)
                 for (int r = 0; r < N_SYMMETRY; ++r)
                     if (idx[p][q] == idx[p][r]) ++coeff_sq;
