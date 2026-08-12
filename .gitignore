@@ -1,0 +1,12 @@
+2048
+solver
+train
+etable
+tests/test_*
+!tests/*.cpp
+*.bin
+*.tc
+*.et
+data/
+.DS_Store
+__pycache__/

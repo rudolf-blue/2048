@@ -1,0 +1,296 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "board.h"
+#include "ntuple.h"
+
+struct BestMove {
+    int      dir    = -1;
+    uint32_t reward = 0;
+    Board    after  = 0;
+    float    value  = 0.0f;
+};
+
+static BestMove greedy(const ntuple::Network& net, Board b) {
+    BestMove best;
+    float best_value = -1e30f;
+    for (int dir = 0; dir < 4; ++dir) {
+        MoveOut m = apply_move(dir, b);
+        if (!m.moved) continue;
+        float v = float(m.reward) + net.value(m.board);
+        if (v > best_value) {
+            best_value = v;
+            best = {dir, m.reward, m.board, v};
+        }
+    }
+    return best;
+}
+
+struct Stats {
+    std::atomic<uint64_t> games{0};
+    std::atomic<uint64_t> score_sum{0};
+    std::atomic<uint64_t> moves_sum{0};
+    std::atomic<uint64_t> reached[16];
+    Stats() { for (auto& r : reached) r.store(0); }
+
+    void record(uint64_t score, int moves, int max_e) {
+        games.fetch_add(1, std::memory_order_relaxed);
+        score_sum.fetch_add(score, std::memory_order_relaxed);
+        moves_sum.fetch_add(uint64_t(moves), std::memory_order_relaxed);
+        if (max_e < 16) reached[max_e].fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+struct Window {
+    uint64_t games = 0, score = 0, moves = 0, reached[16] = {0};
+};
+
+static constexpr double MAX_SANE_WEIGHT = 1e7;
+
+static bool weights_sane(const ntuple::Network& net, double* worst = nullptr) {
+    double mx = 0.0;
+    for (int s = 0; s < ntuple::N_STAGES; ++s) {
+        const float* base = &net.w[size_t(s) * ntuple::STAGE_SIZE];
+        for (size_t i = 0; i < ntuple::STAGE_SIZE; i += 4096) {
+            float v = base[i];
+            if (!std::isfinite(v)) { if (worst) *worst = INFINITY; return false; }
+            double a = std::fabs(double(v));
+            if (a > mx) mx = a;
+        }
+    }
+    if (worst) *worst = mx;
+    return mx <= MAX_SANE_WEIGHT;
+}
+
+static Window snapshot(const Stats& s) {
+    Window w;
+    w.games = s.games.load();
+    w.score = s.score_sum.load();
+    w.moves = s.moves_sum.load();
+    for (int i = 0; i < 16; ++i) w.reached[i] = s.reached[i].load();
+    return w;
+}
+
+int main(int argc, char* argv[]) {
+    init_tables();
+
+    uint64_t total_games = 20000;
+    float    alpha       = -1.0f;
+    bool     use_tc      = true;
+    float    tc_decay    = 0.999f;
+    double   max_seconds = 0.0;
+    uint64_t cli_seed    = 0;
+    bool     have_seed   = false;
+    int      threads     = 1;
+    uint64_t report_every = 1000;
+    uint64_t save_every   = 5000;
+    std::string out_path  = "ntuple.bin";
+    std::string resume_path;
+
+    for (int i = 1; i < argc; ++i) {
+        auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
+        if      (arg("--games")   && i + 1 < argc) total_games  = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg("--alpha")   && i + 1 < argc) alpha        = float(std::atof(argv[++i]));
+        else if (arg("--threads") && i + 1 < argc) threads      = std::atoi(argv[++i]);
+        else if (arg("--out")     && i + 1 < argc) out_path     = argv[++i];
+        else if (arg("--resume")  && i + 1 < argc) resume_path  = argv[++i];
+        else if (arg("--report")  && i + 1 < argc) report_every = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg("--save-every") && i + 1 < argc) save_every = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg("--seed")    && i + 1 < argc) { cli_seed = std::strtoull(argv[++i], nullptr, 10); have_seed = true; }
+        else if (arg("--no-tc"))  use_tc = false;
+        else if (arg("--tc-decay") && i + 1 < argc) tc_decay = float(std::atof(argv[++i]));
+        else if (arg("--max-seconds") && i + 1 < argc) max_seconds = std::atof(argv[++i]);
+        else if (arg("--help") || arg("-h")) {
+            std::printf(
+                "usage: %s [options]\n"
+                "  --games N        self-play games to run (default 20000)\n"
+                "  --alpha F        TD learning rate (default scales as 1/sqrt(threads))\n"
+                "  --no-tc          disable temporal-coherence adaptive step sizes\n"
+                "  --threads N      parallel self-play workers (default 1)\n"
+                "  --out FILE       weights output (default ntuple.bin)\n"
+                "  --resume FILE    continue training from existing weights\n"
+                "  --report N       print progress every N games (default 1000)\n"
+                "  --save-every N   checkpoint every N games (default 5000)\n"
+                "  --max-seconds F  stop and save after F seconds of wall clock\n"
+                "  --seed N         seed all workers reproducibly\n", argv[0]);
+            return 0;
+        }
+    }
+
+    threads = std::max(1, std::min(threads, 256));
+
+    if (alpha < 0.0f) {
+        float base = use_tc ? 0.3f : 0.03f;
+        alpha = base * std::sqrt(16.0f / float(threads));
+    }
+
+    static ntuple::Network net;
+    net.tc_decay = tc_decay;
+    if (use_tc) net.enable_tc();
+    if (!resume_path.empty()) {
+        std::string err;
+        if (net.load(resume_path, &err))
+            std::printf("resuming from %s\n", resume_path.c_str());
+        else
+            std::printf("could not resume (%s), starting from zero\n", err.c_str());
+    }
+
+    double weights_mb = double(net.w.size() * sizeof(float)) / (1024.0 * 1024.0);
+    std::printf("network        %d patterns x %d cells x %d symmetries = %d features/eval\n",
+                ntuple::N_PATTERNS, ntuple::PATTERN_LEN, ntuple::N_SYMMETRY, ntuple::N_FEATURES);
+    std::printf("stages         %d (by largest tile, from %d)\n",
+                ntuple::N_STAGES, 1 << ntuple::STAGE_BASE_EXP);
+    std::printf("memory         %.0f MB weights", weights_mb);
+    if (use_tc) std::printf(" + %.0f MB temporal-coherence accumulators", 2 * weights_mb);
+    std::printf("\n");
+    std::printf("training       %llu games, alpha %.2f%s, %d thread%s\n\n",
+                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "",
+                threads, threads == 1 ? "" : "s");
+
+    Stats stats;
+    std::atomic<bool> abort_flag{false};
+    std::atomic<uint64_t> issued{0};
+    std::mutex report_mutex;
+    Window last;
+    auto t_start = std::chrono::steady_clock::now();
+    auto t_last = t_start;
+
+    auto splitmix64 = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = x;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    uint64_t base_seed = have_seed ? cli_seed : uint64_t(std::random_device{}());
+
+    auto worker = [&](int id) {
+        seed_rng(splitmix64(base_seed + 0x9E3779B97F4A7C15ULL * uint64_t(id + 1)));
+        for (;;) {
+            if (abort_flag.load(std::memory_order_relaxed)) return;
+            uint64_t n = issued.fetch_add(1, std::memory_order_relaxed);
+            if (n >= total_games) return;
+            if (max_seconds > 0.0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start)
+                        .count() > max_seconds)
+                return;
+
+            Board s = new_game();
+            uint64_t score = 0;
+            int moves = 0;
+
+            BestMove cur = greedy(net, s);
+            if (cur.dir < 0) {
+                std::fprintf(stderr, "\ntrain: no legal move on a fresh board, the "
+                                     "evaluator has gone non-finite; stopping\n");
+                abort_flag.store(true, std::memory_order_relaxed);
+                return;
+            }
+
+            for (;;) {
+                score += cur.reward;
+                ++moves;
+                Board next_state = spawn_tile(cur.after);
+
+                BestMove nxt = greedy(net, next_state);
+                float target = (nxt.dir < 0) ? 0.0f : nxt.value;
+                net.update(cur.after, target - (cur.value - float(cur.reward)), alpha);
+
+                if (nxt.dir < 0) {
+                    stats.record(score, moves, max_exp(next_state));
+                    break;
+                }
+                cur = nxt;
+            }
+
+            uint64_t done = stats.games.load(std::memory_order_relaxed);
+            if (report_every && done % report_every == 0) {
+                std::lock_guard<std::mutex> lock(report_mutex);
+                Window now = snapshot(stats);
+                if (now.games > last.games) {
+                    uint64_t dg = now.games - last.games;
+                    auto t_now = std::chrono::steady_clock::now();
+                    double secs = std::chrono::duration<double>(t_now - t_last).count();
+
+                    std::printf("%8llu games   mean score %8.0f   %5.0f moves   ",
+                                (unsigned long long)now.games,
+                                double(now.score - last.score) / double(dg),
+                                double(now.moves - last.moves) / double(dg));
+                    for (int e = 15; e >= 10; --e) {
+                        uint64_t hits = 0;
+                        for (int k = e; k < 16; ++k) hits += now.reached[k] - last.reached[k];
+                        if (hits) std::printf("%d:%.0f%% ", tile_value(e), 100.0 * double(hits) / double(dg));
+                    }
+                    std::printf("  %.0f games/s\n", secs > 0 ? double(dg) / secs : 0.0);
+                    std::fflush(stdout);
+
+                    last = now;
+                    t_last = t_now;
+                }
+            }
+
+            if (save_every && done % save_every == 0) {
+                std::lock_guard<std::mutex> lock(report_mutex);
+                if (abort_flag.load(std::memory_order_relaxed)) return;
+                double worst = 0.0;
+                if (!weights_sane(net, &worst)) {
+                    std::fprintf(stderr, "\ntrain: weights diverged (max |w| = %.3g), stopping "
+                                         "without overwriting %s\n", worst, out_path.c_str());
+                    abort_flag.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                int promoted = net.promote_stages();
+                if (promoted)
+                    std::printf("         seeded %d new stage%s from the stage below\n",
+                                promoted, promoted == 1 ? "" : "s");
+                net.save(out_path);
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    for (int i = 1; i < threads; ++i) pool.emplace_back(worker, i);
+    worker(0);
+    for (auto& t : pool) t.join();
+
+    double max_abs = 0.0;
+    uint64_t nonfinite = 0;
+    for (float v : net.w) {
+        if (!std::isfinite(v)) { ++nonfinite; continue; }
+        double a = std::fabs(double(v));
+        if (a > max_abs) max_abs = a;
+    }
+    std::printf("\nweight range   max |w| = %.3g\n", max_abs);
+    if (nonfinite || max_abs > MAX_SANE_WEIGHT || abort_flag.load()) {
+        const char* why = nonfinite            ? "non-finite weights"
+                        : max_abs > MAX_SANE_WEIGHT ? "weights blew up (finite, but far past any real score)"
+                                                    : "a worker aborted";
+        std::fprintf(stderr,
+                     "\ntrain: %s, %llu non-finite, max |w| = %.3g.\n"
+                     "       NOT overwriting %s; the last good checkpoint is preserved.\n"
+                     "       Lower --alpha or the thread count.\n",
+                     why, (unsigned long long)nonfinite, max_abs, out_path.c_str());
+        return 2;
+    }
+
+    if (!net.save(out_path)) {
+        std::fprintf(stderr, "train: failed to write %s\n", out_path.c_str());
+        return 1;
+    }
+
+    Window final = snapshot(stats);
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    std::printf("\ndone           %llu games in %.0fs\n", (unsigned long long)final.games, secs);
+    if (final.games)
+        std::printf("mean score     %.0f\n", double(final.score) / double(final.games));
+    std::printf("weights        %s\n", out_path.c_str());
+    std::printf("\nnow run:       ./solver\n");
+    return 0;
+}
