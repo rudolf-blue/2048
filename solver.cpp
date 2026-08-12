@@ -95,7 +95,7 @@ public:
     }
 
     int   depth      = 3;
-    float cutoff     = 1e-4f;
+    float cutoff     = 3e-3f;
     uint64_t leaves  = 0;
     uint64_t visits  = 0;
 
@@ -203,6 +203,7 @@ struct Options {
     bool  tsv        = false;
     bool  probe      = false;
     bool  bestmove   = false;
+    bool  greedy     = false;
     double max_seconds = 0.0;
     int   bench_moves = 2000;
 };
@@ -280,7 +281,7 @@ static void run_bestmove(const Eval& eval, const Options& o) {
         char* end = nullptr;
         Board b = std::strtoull(line, &end, 16);
         if (end == line) continue;
-        search.depth = o.depth > 0 ? o.depth : pick_depth(o, b);
+        search.depth = o.greedy ? 0 : (o.depth > 0 ? o.depth : pick_depth(o, b));
         int dir = search.best_move(b);
         std::printf("%c\n", dir < 0 ? '-' : DIR_CHAR[dir]);
     }
@@ -378,9 +379,14 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
     for (auto& r : results) total_moves += uint64_t(r.moves);
     double secs = total_secs > 0 ? total_secs : 1e-9;
 
+    const uint64_t played = results.size();
+    if (played == 0) { std::printf("\nno games completed\n"); return; }
+
     std::printf("\nevaluator      %s\n", eval_name);
-    std::printf("games          %d\n", o.games);
-    std::printf("mean score     %s\n", ui::group(total_score / uint64_t(o.games)).c_str());
+    std::printf("games          %llu", (unsigned long long)played);
+    if (played != uint64_t(o.games)) std::printf("  (of %d requested)", o.games);
+    std::printf("\n");
+    std::printf("mean score     %s\n", ui::group(total_score / played).c_str());
     std::printf("median score   %s\n", ui::group(scores[scores.size() / 2]).c_str());
     std::printf("best score     %s\n", ui::group(scores.back()).c_str());
     std::printf("speed          %.1f moves/s, %.2f M positions/s\n",
@@ -391,7 +397,7 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
     for (int e = 15; e >= 7; --e) {
         cumulative += hist[e];
         if (cumulative == 0) continue;
-        std::printf("%d:%.0f%%  ", tile_value(e), 100.0 * cumulative / o.games);
+        std::printf("%d:%.0f%%  ", tile_value(e), 100.0 * cumulative / double(played));
     }
     std::printf("\n\n");
 }
@@ -421,6 +427,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--tsv"))       { o.tsv = true; o.quiet = true; }
         else if (arg("--probe"))     { o.probe = true; o.quiet = true; }
         else if (arg("--bestmove"))  { o.bestmove = true; o.quiet = true; }
+        else if (arg("--greedy"))    o.greedy = true;
         else if (arg("--max-seconds") && i + 1 < argc) o.max_seconds = std::atof(argv[++i]);
         else if (arg("--quiet"))     o.quiet = true;
         else if (arg("--bench"))     o.bench = true;
@@ -430,7 +437,7 @@ int main(int argc, char* argv[]) {
                 "  --games N        play N games and report statistics\n"
                 "  --depth N        fixed search depth (default: adapt to distinct tiles)\n"
                 "  --max-depth N    cap for adaptive depth (default 4)\n"
-                "  --cutoff F       probability cutoff for branch pruning (default 1e-4)\n"
+                "  --cutoff F       probability cutoff for branch pruning (default 3e-3)\n"
                 "  --tt-bits N      transposition table size, 2^N entries (default 21)\n"
                 "  --weights FILE   n-tuple weights (default ntuple.bin)\n"
                 "  --mlp FILE       use the dense MLP from train.py instead\n"
@@ -441,6 +448,7 @@ int main(int argc, char* argv[]) {
                 "  --bench          measure search throughput\n"
                 "  --probe          read hex boards on stdin, print evaluator values\n"
                 "  --bestmove       read hex boards on stdin, print the chosen move\n"
+                "  --greedy         no search: rank moves by the evaluator alone (1 ply)\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);
             return 0;
         }
