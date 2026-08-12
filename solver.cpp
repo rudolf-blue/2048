@@ -196,7 +196,7 @@ struct Options {
     int   depth      = 0;
     int   max_depth  = 4;
     int   tt_bits    = 21;
-    float cutoff     = 1e-4f;
+    float cutoff     = 3e-3f;
     bool  headless   = false;
     bool  quiet      = false;
     bool  bench      = false;
