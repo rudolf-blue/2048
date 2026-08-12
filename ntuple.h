@@ -142,11 +142,25 @@ struct Network {
         return sum;
     }
 
-    inline void update(Board b, float error, float alpha) {
-        int st = stage_of(b);
-        size_t off = size_t(st) * STAGE_SIZE;
+    inline void ensure_seeded(int st) {
         if (stage_updates[st].fetch_add(1, std::memory_order_acq_rel) == 0 && st > 0)
             seed_stage_from_below(st);
+    }
+
+    inline void update_toward(Board b, float target, float alpha) {
+        int st = stage_of(b);
+        ensure_seeded(st);
+        update_raw(b, st, target - value(b), alpha);
+    }
+
+    inline void update(Board b, float error, float alpha) {
+        int st = stage_of(b);
+        ensure_seeded(st);
+        update_raw(b, st, error, alpha);
+    }
+
+    inline void update_raw(Board b, int st, float error, float alpha) {
+        size_t off = size_t(st) * STAGE_SIZE;
 
         uint32_t idx[N_PATTERNS][N_SYMMETRY];
         int coeff_sq = 0;

@@ -62,13 +62,15 @@ def generate(args):
     print(f"generating with {'n-tuple ' + weights if weights else 'heuristic'} "
           f"evaluator, {args.workers} workers", flush=True)
 
-    per_worker = max(1, args.games // args.workers)
-    jobs = [(args.solver, per_worker, args.depth, weights, 1000 + i)
-            for i in range(args.workers)]
+    n_workers = max(1, min(args.workers, args.games))
+    base, extra = divmod(args.games, n_workers)
+    counts = [base + (1 if i < extra else 0) for i in range(n_workers)]
+    jobs = [(args.solver, c, args.depth, weights, 1000 + i)
+            for i, c in enumerate(counts) if c > 0]
 
     t0 = time.time()
     shard, total = 0, 0
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
         for b, y in pool.map(_play_batch, jobs):
             if len(b) == 0:
                 continue

@@ -54,11 +54,12 @@ struct Window {
 
 static constexpr double MAX_SANE_WEIGHT = 1e7;
 
-static bool weights_sane(const ntuple::Network& net, double* worst = nullptr) {
+static bool weights_sane(const ntuple::Network& net, double* worst = nullptr,
+                         size_t stride = 1) {
     double mx = 0.0;
     for (int s = 0; s < ntuple::N_STAGES; ++s) {
         const float* base = &net.w[size_t(s) * ntuple::STAGE_SIZE];
-        for (size_t i = 0; i < ntuple::STAGE_SIZE; i += 4096) {
+        for (size_t i = 0; i < ntuple::STAGE_SIZE; i += stride) {
             float v = base[i];
             if (!std::isfinite(v)) { if (worst) *worst = INFINITY; return false; }
             double a = std::fabs(double(v));
@@ -201,7 +202,7 @@ int main(int argc, char* argv[]) {
 
                 BestMove nxt = greedy(net, next_state);
                 float target = (nxt.dir < 0) ? 0.0f : nxt.value;
-                net.update(cur.after, target - (cur.value - float(cur.reward)), alpha);
+                net.update_toward(cur.after, target, alpha);
 
                 if (nxt.dir < 0) {
                     stats.record(score, moves, max_exp(next_state));
