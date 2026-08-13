@@ -1,5 +1,7 @@
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include "board.h"
 #include "ntuple.h"
 
@@ -44,7 +46,9 @@ int main() {
     std::printf("symmetry invariance   20000 boards x 8 transforms, %d failures\n", sym_fail);
     fails += sym_fail;
 
-    const char* path = "./_nt_roundtrip.bin";
+    std::string tmpdir = std::getenv("NTUPLE_TMPDIR") ? std::getenv("NTUPLE_TMPDIR") : ".";
+    std::string pathbuf = tmpdir + "/_nt_roundtrip.bin";
+    const char* path = pathbuf.c_str();
     if (!net.save(path)) { std::printf("  FAIL save\n"); return 1; }
     static ntuple::Network net2;
     std::string err;

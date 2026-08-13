@@ -92,6 +92,7 @@ int main(int argc, char* argv[]) {
     int      threads     = 1;
     uint64_t report_every = 1000;
     uint64_t save_every   = 5000;
+    double   min_save_seconds = 300.0;
     std::string out_path  = "ntuple.bin";
     std::string resume_path;
 
@@ -108,6 +109,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--no-tc"))  use_tc = false;
         else if (arg("--tc-decay") && i + 1 < argc) tc_decay = float(std::atof(argv[++i]));
         else if (arg("--max-seconds") && i + 1 < argc) max_seconds = std::atof(argv[++i]);
+        else if (arg("--min-save-seconds") && i + 1 < argc) min_save_seconds = std::atof(argv[++i]);
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -120,6 +122,7 @@ int main(int argc, char* argv[]) {
                 "  --report N       print progress every N games (default 1000)\n"
                 "  --save-every N   checkpoint every N games (default 5000)\n"
                 "  --max-seconds F  stop and save after F seconds of wall clock\n"
+                "  --min-save-seconds F  never checkpoint more often than this (default 300)\n"
                 "  --seed N         seed all workers reproducibly\n", argv[0]);
             return 0;
         }
@@ -162,6 +165,7 @@ int main(int argc, char* argv[]) {
     Window last;
     auto t_start = std::chrono::steady_clock::now();
     auto t_last = t_start;
+    auto last_save = t_start;
 
     auto splitmix64 = [](uint64_t x) {
         x += 0x9E3779B97F4A7C15ULL;
@@ -239,6 +243,11 @@ int main(int argc, char* argv[]) {
 
             if (save_every && done % save_every == 0) {
                 std::lock_guard<std::mutex> lock(report_mutex);
+                auto now_t = std::chrono::steady_clock::now();
+                if (min_save_seconds > 0.0 &&
+                    std::chrono::duration<double>(now_t - last_save).count() < min_save_seconds)
+                    continue;
+                last_save = now_t;
                 if (abort_flag.load(std::memory_order_relaxed)) return;
                 double worst = 0.0;
                 if (!weights_sane(net, &worst)) {
