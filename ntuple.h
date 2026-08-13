@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -33,9 +34,17 @@
 namespace ntuple {
 
 constexpr int PATTERN_LEN = NTUPLE_LEN;
-constexpr int N_PATTERNS  = 8;
 constexpr int N_SYMMETRY  = 8;
 constexpr int N_STAGES    = NTUPLE_STAGES;
+
+#if NTUPLE_LEN == 4
+constexpr int N_PATTERNS = 7;
+#elif NTUPLE_LEN == 5
+constexpr int N_PATTERNS = 4;
+#else
+constexpr int N_PATTERNS = 6;
+#endif
+
 constexpr size_t TABLE_SIZE = size_t(1) << (4 * PATTERN_LEN);
 constexpr size_t STAGE_SIZE = size_t(N_PATTERNS) * TABLE_SIZE;
 constexpr int N_FEATURES  = N_PATTERNS * N_SYMMETRY;
@@ -54,7 +63,7 @@ constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
     { 0,  1,  2,  3},   { 4,  5,  6,  7},
     { 0,  1,  4,  5},   { 1,  2,  5,  6},
     { 5,  6,  9, 10},   { 0,  1,  2,  4},
-    { 4,  5,  6,  8},   { 0,  4,  8, 12},
+    { 4,  5,  6,  8},
 };
 #elif NTUPLE_LEN == 5
 constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
@@ -62,10 +71,6 @@ constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
     { 4,  5,  6,  7,  8},
     { 0,  1,  2,  4,  5},
     { 4,  5,  6,  8,  9},
-    { 0,  1,  4,  5,  8},
-    { 1,  2,  5,  6,  9},
-    { 0,  1,  2,  3,  7},
-    { 4,  5,  6,  7, 11},
 };
 #else
 constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
@@ -74,15 +79,77 @@ constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
     { 0,  1,  2,  4,  5,  6},
     { 4,  5,  6,  8,  9, 10},
     { 0,  1,  2,  3,  7, 11},
-    { 0,  1,  4,  5,  8,  9},
-    { 1,  2,  5,  6,  9, 10},
     { 0,  1,  2,  5,  6,  7},
 };
 #endif
 
+namespace orbit {
+
+struct SymTable { int m[N_SYMMETRY][16]; };
+
+constexpr SymTable dihedral() {
+    SymTable s{};
+    int i = 0;
+    for (int flip = 0; flip < 2; ++flip)
+        for (int rot = 0; rot < 4; ++rot, ++i)
+            for (int r = 0; r < 4; ++r)
+                for (int col = 0; col < 4; ++col) {
+                    int rr = r, cc = col;
+                    if (flip) cc = 3 - cc;
+                    for (int k = 0; k < rot; ++k) { int nr = cc, nc = 3 - rr; rr = nr; cc = nc; }
+                    s.m[i][r * 4 + col] = rr * 4 + cc;
+                }
+    return s;
+}
+
+constexpr bool same_cells(const int* a, const int* b) {
+    for (int i = 0; i < PATTERN_LEN; ++i) {
+        bool found = false;
+        for (int j = 0; j < PATTERN_LEN; ++j) if (a[i] == b[j]) found = true;
+        if (!found) return false;
+    }
+    return true;
+}
+
+constexpr bool cells_distinct(const int* a) {
+    for (int i = 0; i < PATTERN_LEN; ++i) {
+        if (a[i] < 0 || a[i] > 15) return false;
+        for (int j = i + 1; j < PATTERN_LEN; ++j) if (a[i] == a[j]) return false;
+    }
+    return true;
+}
+
+constexpr bool same_orbit(int p, int r) {
+    const SymTable s = dihedral();
+    for (int q = 0; q < N_SYMMETRY; ++q) {
+        int img[PATTERN_LEN] = {};
+        for (int k = 0; k < PATTERN_LEN; ++k) img[k] = s.m[q][PATTERNS[p][k]];
+        if (same_cells(img, PATTERNS[r])) return true;
+    }
+    return false;
+}
+
+constexpr bool all_windows_distinct() {
+    for (int p = 0; p < N_PATTERNS; ++p) {
+        if (!cells_distinct(PATTERNS[p])) return false;
+        for (int r = p + 1; r < N_PATTERNS; ++r)
+            if (same_orbit(p, r)) return false;
+    }
+    return true;
+}
+
+}
+
+static_assert(orbit::all_windows_distinct(),
+              "two windows in PATTERNS are dihedral images of one another (or a "
+              "window repeats a cell): under the 8-symmetry expansion they index "
+              "the identical feature set, so one of them is pure dead weight");
+
 struct Network {
-    std::vector<float> w;
-    std::vector<float> tc_net, tc_abs;
+    struct TcPair { float net, abs; };
+
+    std::vector<float>  w;
+    std::vector<TcPair> tc_acc;
     bool  tc = false;
     float tc_decay = 0.999f;
     float resume_rate = 1.0f;
@@ -99,8 +166,7 @@ struct Network {
     }
 
     void enable_tc() {
-        tc_net.assign(w.size(), 0.0f);
-        tc_abs.assign(w.size(), 0.0f);
+        tc_acc.assign(w.size(), TcPair{0.0f, 0.0f});
         tc = true;
     }
 
@@ -223,6 +289,7 @@ struct Network {
     }
 
     inline void ensure_seeded(int st) {
+        if (stage_updates[st].load(std::memory_order_acquire) != 0) return;
         if (stage_updates[st].fetch_add(1, std::memory_order_acq_rel) == 0 && st > 0)
             seed_stage_from_below(st);
     }
@@ -261,12 +328,13 @@ struct Network {
             for (int q = 0; q < N_SYMMETRY; ++q) {
                 size_t i = table + idx[p][q];
                 if (tc) {
-                    float abs_sum = tc_abs[i];
-                    float rate = (abs_sum > 0.0f) ? std::fabs(tc_net[i]) / abs_sum : resume_rate;
+                    TcPair& acc = tc_acc[i];
+                    float abs_sum = acc.abs;
+                    float rate = (abs_sum > 0.0f) ? std::fabs(acc.net) / abs_sum : resume_rate;
                     if (rate > 1.0f) rate = 1.0f;
-                    w[i]      += rate * step;
-                    tc_net[i] = tc_decay * tc_net[i] + step;
-                    tc_abs[i] = tc_decay * tc_abs[i] + std::fabs(step);
+                    w[i]    += rate * step;
+                    acc.net = tc_decay * acc.net + step;
+                    acc.abs = tc_decay * abs_sum + std::fabs(step);
                 } else {
                     w[i] += step;
                 }
@@ -274,17 +342,22 @@ struct Network {
         }
     }
 
+    void reset_to_untrained() {
+        std::fill(w.begin(), w.end(), 0.0f);
+        if (tc) std::fill(tc_acc.begin(), tc_acc.end(), TcPair{0.0f, 0.0f});
+        for (auto& u : stage_updates) u.store(0);
+        resume_rate = 1.0f;
+        trained = false;
+    }
+
     void seed_stage_from_below(int s) {
         if (s <= 0 || s >= N_STAGES) return;
         std::lock_guard<std::mutex> guard(io_mutex);
         std::memcpy(&w[size_t(s) * STAGE_SIZE], &w[size_t(s - 1) * STAGE_SIZE],
                     STAGE_SIZE * sizeof(float));
-        if (tc) {
-            std::memcpy(&tc_net[size_t(s) * STAGE_SIZE], &tc_net[size_t(s - 1) * STAGE_SIZE],
-                        STAGE_SIZE * sizeof(float));
-            std::memcpy(&tc_abs[size_t(s) * STAGE_SIZE], &tc_abs[size_t(s - 1) * STAGE_SIZE],
-                        STAGE_SIZE * sizeof(float));
-        }
+        if (tc)
+            std::memcpy(&tc_acc[size_t(s) * STAGE_SIZE], &tc_acc[size_t(s - 1) * STAGE_SIZE],
+                        STAGE_SIZE * sizeof(TcPair));
     }
 
     int promote_stages() {
@@ -354,12 +427,20 @@ struct Network {
         if (std::memcmp(patterns, PATTERNS, sizeof(PATTERNS)) != 0)
             return fail(path + " was trained with a different pattern set");
 
-        const size_t CHUNK = size_t(1) << 24;
         const size_t have = size_t(file_stages) * STAGE_SIZE;
+        const long body = long(sizeof(float)) * long(have);
+        const long here = std::ftell(f);
+        if (here < 0 || std::fseek(f, 0, SEEK_END) != 0)
+            return fail(path + " is not seekable");
+        const long end = std::ftell(f);
+        if (end - here < body) return fail(path + " is truncated");
+        if (std::fseek(f, here, SEEK_SET) != 0) return fail(path + " is not seekable");
+
+        const size_t CHUNK = size_t(1) << 24;
         for (size_t off = 0; off < have; off += CHUNK) {
             size_t n = std::min(CHUNK, have - off);
             if (std::fread(w.data() + off, sizeof(float), n, f) != n)
-                return fail(path + " is truncated");
+                return fail(path + " could not be read");
         }
         std::fclose(f);
 
@@ -373,10 +454,8 @@ struct Network {
 
         for (int s = 0; s < N_STAGES; ++s) {
             const float* base = &w[size_t(s) * STAGE_SIZE];
-            bool nonzero = false;
-            for (size_t i = 0; i < STAGE_SIZE && !nonzero; i += 4096)
-                if (base[i] != 0.0f) nonzero = true;
-            if (nonzero) stage_updates[s].store(1);
+            for (size_t i = 0; i < STAGE_SIZE; ++i)
+                if (base[i] != 0.0f) { stage_updates[s].store(1); break; }
         }
         resume_rate = 0.05f;
         trained = true;
