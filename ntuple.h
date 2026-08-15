@@ -264,11 +264,55 @@ struct Network {
     }
 
     inline float value(Board b) const {
+#ifdef NTUPLE_QUANT16
+        return value_q16(b);
+#else
         Board sb[N_SYMMETRY];
         symmetries(b, sb);
         const float* base = w.data() + size_t(stage_of(b)) * STAGE_SIZE;
         return add_patterns(base, sb, std::make_index_sequence<N_PATTERNS>{});
+#endif
     }
+
+#ifdef NTUPLE_QUANT16
+    std::vector<int16_t> wq;
+    float quant_scale = 1.0f;
+
+    void build_quantized() {
+        float mx = 0.0f;
+        for (float v : w) { float a = std::fabs(v); if (a > mx) mx = a; }
+        quant_scale = (mx > 0.0f) ? mx / 32767.0f : 1.0f;
+        const float inv = 1.0f / quant_scale;
+        wq.resize(w.size());
+        for (size_t i = 0; i < w.size(); ++i) {
+            float s = w[i] * inv;
+            wq[i] = int16_t(s >= 0.0f ? s + 0.5f : s - 0.5f);
+        }
+        std::vector<float>().swap(w);
+    }
+
+    template <int P, size_t... Q>
+    NTUPLE_ALWAYS_INLINE int32_t add_syms_q(const int16_t* table, const Board* sb,
+                                            int32_t sum, std::index_sequence<Q...>) const {
+        ((sum += table[window<P>(sb[Q])]), ...);
+        return sum;
+    }
+    template <size_t... P>
+    NTUPLE_ALWAYS_INLINE int32_t add_patterns_q(const int16_t* base, const Board* sb,
+                                                std::index_sequence<P...>) const {
+        int32_t sum = 0;
+        ((sum = add_syms_q<int(P)>(base + P * TABLE_SIZE, sb, sum,
+                                   std::make_index_sequence<N_SYMMETRY>{})), ...);
+        return sum;
+    }
+    inline float value_q16(Board b) const {
+        Board sb[N_SYMMETRY];
+        symmetries(b, sb);
+        const int16_t* base = wq.data() + size_t(stage_of(b)) * STAGE_SIZE;
+        return float(add_patterns_q(base, sb, std::make_index_sequence<N_PATTERNS>{}))
+               * quant_scale;
+    }
+#endif
 
     void check_fast_symmetries() const {
         Board marker = 0;
@@ -467,6 +511,9 @@ struct Network {
                 if (base[i] != 0.0f) { stage_updates[s].store(1); break; }
         }
         resume_rate = 0.05f;
+#ifdef NTUPLE_QUANT16
+        build_quantized();
+#endif
         trained = true;
         return true;
     }

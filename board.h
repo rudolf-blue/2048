@@ -134,11 +134,14 @@ inline MoveOut apply_move(int dir, Board b) {
     return {nb, reward, nb != b};
 }
 
+inline Board empty_mask(Board b) {
+    Board t = b | (b >> 1);
+    t |= t >> 2;
+    return ~t & 0x1111111111111111ULL;
+}
+
 inline int count_empty(Board b) {
-    int n = 0;
-    for (int i = 0; i < 16; ++i)
-        if (!tile_at(b, i)) ++n;
-    return n;
+    return __builtin_popcountll(empty_mask(b));
 }
 
 inline int count_distinct(Board b) {

@@ -152,7 +152,8 @@ private:
         if (e.board == b && e.stamp == stamp_ && e.depth >= depth) return e.value;
 
         ++visits;
-        int empties = count_empty(b);
+        Board em = empty_mask(b);
+        int empties = __builtin_popcountll(em);
         if (empties == 0) {
             ++leaves;
             return ev_.value(b);
@@ -160,10 +161,10 @@ private:
 
         float share = cprob / float(empties);
         float total = 0.0f;
-        for (int i = 0; i < 16; ++i) {
-            if (tile_at(b, i)) continue;
-            total += 0.9f * max_node(with_tile(b, i, 1), depth - 1, share * 0.9f);
-            total += 0.1f * max_node(with_tile(b, i, 2), depth - 1, share * 0.1f);
+        for (Board m = em; m; m &= m - 1) {
+            int shift = __builtin_ctzll(m);
+            total += 0.9f * max_node(b | (Board(1) << shift), depth - 1, share * 0.9f);
+            total += 0.1f * max_node(b | (Board(2) << shift), depth - 1, share * 0.1f);
         }
         float value = total / float(empties);
 
