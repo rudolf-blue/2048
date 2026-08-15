@@ -3,8 +3,8 @@
 #ifndef NTUPLE_LEN
 #define NTUPLE_LEN 5
 #endif
-#if NTUPLE_LEN != 4 && NTUPLE_LEN != 5 && NTUPLE_LEN != 6
-#error "NTUPLE_LEN must be 4, 5 or 6"
+#if NTUPLE_LEN != 4 && NTUPLE_LEN != 5 && NTUPLE_LEN != 6 && NTUPLE_LEN != 7
+#error "NTUPLE_LEN must be 4, 5, 6 or 7"
 #endif
 
 #ifndef NTUPLE_STAGES
@@ -72,7 +72,7 @@ constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
     { 0,  1,  2,  4,  5},
     { 4,  5,  6,  8,  9},
 };
-#else
+#elif NTUPLE_LEN == 6
 constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
     { 0,  1,  2,  3,  4,  5},
     { 4,  5,  6,  7,  8,  9},
@@ -80,6 +80,15 @@ constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
     { 4,  5,  6,  8,  9, 10},
     { 0,  1,  2,  3,  7, 11},
     { 0,  1,  2,  5,  6,  7},
+};
+#else
+constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
+    { 0,  1,  2,  3,  4,  5,  6},
+    { 4,  5,  6,  7,  8,  9, 10},
+    { 0,  1,  2,  4,  5,  6,  8},
+    { 1,  2,  3,  5,  6,  7,  9},
+    { 0,  1,  2,  3,  7, 11, 15},
+    { 0,  1,  2,  5,  6,  7, 10},
 };
 #endif
 

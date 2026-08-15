@@ -402,6 +402,14 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
     std::printf("\n\n");
 }
 
+template <class Eval>
+static void dispatch(const Eval& eval, const Options& o, const char* name) {
+    if      (o.bestmove) run_bestmove(eval, o);
+    else if (o.probe)    run_probe(eval);
+    else if (o.bench)    run_bench(eval, o);
+    else                 run_games(eval, o, name);
+}
+
 int main(int argc, char* argv[]) {
     init_tables();
     heur::init();
@@ -461,8 +469,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (force_heuristic) {
-        heur::Evaluator eval;
-        if (o.bestmove) run_bestmove(eval, o); else if (o.probe) run_probe(eval); else if (o.bench) run_bench(eval, o); else run_games(eval, o, "heuristic");
+        dispatch(heur::Evaluator{}, o, "heuristic");
         return 0;
     }
 
@@ -473,24 +480,21 @@ int main(int argc, char* argv[]) {
             std::fprintf(stderr, "solver: %s\n", err.c_str());
             return 1;
         }
-        MlpEvaluator eval{&net};
         std::fprintf(stderr, "solver: loaded MLP weights from %s\n", mlp_path.c_str());
-        if (o.bestmove) run_bestmove(eval, o); else if (o.probe) run_probe(eval); else if (o.bench) run_bench(eval, o); else run_games(eval, o, "mlp");
+        dispatch(MlpEvaluator{&net}, o, "mlp");
         return 0;
     }
 
     static ntuple::Network net;
     std::string err;
     if (net.load(ntuple_path, &err)) {
-        NTupleEvaluator eval{&net};
         std::fprintf(stderr, "solver: loaded n-tuple weights from %s\n", ntuple_path.c_str());
-        if (o.bestmove) run_bestmove(eval, o); else if (o.probe) run_probe(eval); else if (o.bench) run_bench(eval, o); else run_games(eval, o, "n-tuple");
+        dispatch(NTupleEvaluator{&net}, o, "n-tuple");
     } else {
         std::fprintf(stderr, "solver: %s, falling back to the heuristic evaluator\n"
                              "        train a network with:  make train && ./train --games 50000\n",
                      err.c_str());
-        heur::Evaluator eval;
-        if (o.bestmove) run_bestmove(eval, o); else if (o.probe) run_probe(eval); else if (o.bench) run_bench(eval, o); else run_games(eval, o, "heuristic (untrained)");
+        dispatch(heur::Evaluator{}, o, "heuristic (untrained)");
     }
     return 0;
 }
