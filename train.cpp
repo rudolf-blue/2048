@@ -87,6 +87,7 @@ int main(int argc, char* argv[]) {
     bool     use_tc      = true;
     float    tc_decay    = 0.999f;
     double   max_seconds = 0.0;
+    float    terminal_penalty = 0.0f;
     uint64_t cli_seed    = 0;
     bool     have_seed   = false;
     int      threads     = 1;
@@ -109,6 +110,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--no-tc"))  use_tc = false;
         else if (arg("--tc-decay") && i + 1 < argc) tc_decay = float(std::atof(argv[++i]));
         else if (arg("--max-seconds") && i + 1 < argc) max_seconds = std::atof(argv[++i]);
+        else if (arg("--terminal-penalty") && i + 1 < argc) terminal_penalty = float(std::atof(argv[++i]));
         else if (arg("--min-save-seconds") && i + 1 < argc) min_save_seconds = std::atof(argv[++i]);
         else if (arg("--help") || arg("-h")) {
             std::printf(
@@ -122,6 +124,7 @@ int main(int argc, char* argv[]) {
                 "  --report N       print progress every N games (default 1000)\n"
                 "  --save-every N   checkpoint every N games (default 5000)\n"
                 "  --max-seconds F  stop and save after F seconds of wall clock\n"
+                "  --terminal-penalty F  value a dead position at -F instead of 0 (default 0)\n"
                 "  --min-save-seconds F  never checkpoint more often than this (default 300)\n"
                 "  --seed N         seed all workers reproducibly\n", argv[0]);
             return 0;
@@ -205,7 +208,7 @@ int main(int argc, char* argv[]) {
                 Board next_state = spawn_tile(cur.after);
 
                 BestMove nxt = greedy(net, next_state);
-                float target = (nxt.dir < 0) ? 0.0f : nxt.value;
+                float target = (nxt.dir < 0) ? -terminal_penalty : nxt.value;
                 net.update_toward(cur.after, target, alpha);
 
                 if (nxt.dir < 0) {
