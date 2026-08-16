@@ -174,13 +174,36 @@ inline std::mt19937_64& rng() {
 inline void     seed_rng(uint64_t s) { rng().seed(s); }
 inline uint64_t rand64()             { return rng()(); }
 
+inline uint64_t mod_small(uint64_t r, int n) {
+    switch (n) {
+        case 1:  return 0;
+        case 2:  return r % 2;
+        case 3:  return r % 3;
+        case 4:  return r % 4;
+        case 5:  return r % 5;
+        case 6:  return r % 6;
+        case 7:  return r % 7;
+        case 8:  return r % 8;
+        case 9:  return r % 9;
+        case 10: return r % 10;
+        case 11: return r % 11;
+        case 12: return r % 12;
+        case 13: return r % 13;
+        case 14: return r % 14;
+        case 15: return r % 15;
+        default: return r % 16;
+    }
+}
+
 inline Board spawn_tile(Board b) {
-    int empties[16], n = 0;
-    for (int i = 0; i < 16; ++i)
-        if (!tile_at(b, i)) empties[n++] = i;
+    Board em = empty_mask(b);
+    int n = __builtin_popcountll(em);
     if (!n) return b;
     uint64_t r = rand64();
-    return with_tile(b, empties[r % unsigned(n)], ((r >> 32) % 10 == 0) ? 2 : 1);
+    uint64_t k = mod_small(r, n);
+    while (k--) em &= em - 1;
+    int shift = __builtin_ctzll(em);
+    return b | (Board(((r >> 32) % 10 == 0) ? 2 : 1) << shift);
 }
 
 inline Board new_game() { return spawn_tile(spawn_tile(0)); }
