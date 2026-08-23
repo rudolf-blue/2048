@@ -33,6 +33,7 @@ struct Options {
 };
 
 static int pick_depth(const Options& o, Board b) {
+    if (o.greedy) return 0;
     if (o.depth > 0) return o.depth;
     int d = count_distinct(b) - 2;
     return std::max(2, std::min(o.max_depth, d));
@@ -118,7 +119,7 @@ static void run_bestmove(const Eval& eval, const Options& o) {
         char* end = nullptr;
         Board b = std::strtoull(line, &end, 16);
         if (end == line) continue;
-        search.depth = o.greedy ? 0 : (o.depth > 0 ? o.depth : pick_depth(o, b));
+        search.depth = pick_depth(o, b);
         int dir = search.best_move(b);
         std::printf("%c\n", dir < 0 ? '-' : DIR_CHAR[dir]);
     }
