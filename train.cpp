@@ -95,6 +95,7 @@ int main(int argc, char* argv[]) {
     uint64_t save_every   = 5000;
     double   min_save_seconds = 300.0;
     std::string out_path  = "ntuple.bin";
+    std::string tc_hist_path;
     std::string resume_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -112,6 +113,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--max-seconds") && i + 1 < argc) max_seconds = std::atof(argv[++i]);
         else if (arg("--terminal-penalty") && i + 1 < argc) terminal_penalty = float(std::atof(argv[++i]));
         else if (arg("--min-save-seconds") && i + 1 < argc) min_save_seconds = std::atof(argv[++i]);
+        else if (arg("--tc-hist") && i + 1 < argc) tc_hist_path = argv[++i];
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -126,7 +128,9 @@ int main(int argc, char* argv[]) {
                 "  --max-seconds F  stop and save after F seconds of wall clock\n"
                 "  --terminal-penalty F  value a dead position at -F instead of 0 (default 0)\n"
                 "  --min-save-seconds F  never checkpoint more often than this (default 300)\n"
-                "  --seed N         seed all workers reproducibly\n", argv[0]);
+                "  --seed N         seed all workers reproducibly\n"
+                "  --tc-hist FILE   on exit, write the histogram of temporal-coherence\n"
+                "                   step ratios |net|/|abs| (256 bins over [0,1])\n", argv[0]);
             return 0;
         }
     }
@@ -296,6 +300,49 @@ int main(int argc, char* argv[]) {
     if (!net.save(out_path)) {
         std::fprintf(stderr, "train: failed to write %s\n", out_path.c_str());
         return 1;
+    }
+
+    if (!tc_hist_path.empty() && net.tc) {
+        const int NBINS = 256;
+        std::vector<uint64_t> bins(NBINS, 0);
+        uint64_t unvisited = 0, counted = 0;
+        for (const auto& a : net.tc_acc) {
+            if (!(a.abs > 0.0f)) { ++unvisited; continue; }
+            float r = std::fabs(a.net) / a.abs;
+            if (!(r >= 0.0f)) r = 0.0f;
+            if (r > 1.0f) r = 1.0f;
+            int b = int(r * float(NBINS));
+            if (b >= NBINS) b = NBINS - 1;
+            ++bins[b];
+            ++counted;
+        }
+        std::FILE* hf = std::fopen(tc_hist_path.c_str(), "w");
+        if (hf) {
+            std::fprintf(hf, "# temporal-coherence step ratio |net|/abs, %d linear bins over [0,1]\n", NBINS);
+            std::fprintf(hf, "# weights %zu   visited %llu   never-visited-since-resume %llu\n",
+                         net.tc_acc.size(), (unsigned long long)counted, (unsigned long long)unvisited);
+            std::fprintf(hf, "bin\tlow\thigh\tcount\n");
+            for (int b = 0; b < NBINS; ++b)
+                std::fprintf(hf, "%d\t%.6f\t%.6f\t%llu\n", b, double(b) / NBINS,
+                             double(b + 1) / NBINS, (unsigned long long)bins[b]);
+            std::fclose(hf);
+        }
+        std::printf("\ntc ratios      %llu visited, %llu untouched since resume\n",
+                    (unsigned long long)counted, (unsigned long long)unvisited);
+        if (counted) {
+            const double qs[] = {0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99};
+            std::printf("               ");
+            uint64_t cum = 0; size_t qi = 0;
+            for (int b = 0; b < NBINS && qi < sizeof(qs) / sizeof(qs[0]); ++b) {
+                cum += bins[b];
+                while (qi < sizeof(qs) / sizeof(qs[0]) &&
+                       double(cum) >= qs[qi] * double(counted)) {
+                    std::printf("p%02.0f=%.3f  ", qs[qi] * 100.0, double(b + 1) / NBINS);
+                    ++qi;
+                }
+            }
+            std::printf("\n");
+        }
     }
 
     Window final = snapshot(stats);

@@ -9,194 +9,17 @@
 #include "mlp.h"
 #include "ntuple.h"
 #include "render.h"
-
-namespace heur {
-
-constexpr float LOST_PENALTY  = 200000.0f;
-constexpr float EMPTY_WEIGHT  = 270.0f;
-constexpr float MERGES_WEIGHT = 700.0f;
-constexpr float MONO_WEIGHT   = 47.0f;
-constexpr float MONO_POWER    = 4.0f;
-constexpr float SUM_WEIGHT    = 11.0f;
-constexpr float SUM_POWER     = 3.5f;
-
-inline float row_table[65536];
-
-inline void init() {
-    static bool done = false;
-    if (done) return;
-    done = true;
-
-    for (unsigned row = 0; row < 65536; ++row) {
-        int t[4];
-        for (int i = 0; i < 4; ++i) t[i] = int((row >> (i * 4)) & 0xF);
-
-        float sum = 0.0f;
-        int empty = 0, merges = 0, counter = 0;
-        for (int i = 0; i < 4; ++i) {
-            int rank = t[i];
-            sum += std::pow(float(rank), SUM_POWER);
-            if (rank == 0) {
-                ++empty;
-            } else {
-                if (counter > 0 && t[i - 1] == rank) ++counter;
-                else counter = 1;
-                if (counter == 2) { ++merges; counter = 0; }
-            }
-        }
-
-        float mono_left = 0.0f, mono_right = 0.0f;
-        for (int i = 0; i < 3; ++i) {
-            float a = std::pow(float(t[i]),     MONO_POWER);
-            float b = std::pow(float(t[i + 1]), MONO_POWER);
-            if (a > b) mono_left  += a - b;
-            else       mono_right += b - a;
-        }
-
-        row_table[row] = LOST_PENALTY
-                       + EMPTY_WEIGHT  * float(empty)
-                       + MERGES_WEIGHT * float(merges)
-                       - MONO_WEIGHT   * std::min(mono_left, mono_right)
-                       - SUM_WEIGHT    * sum;
-    }
-}
-
-struct Evaluator {
-    static constexpr bool score_units = false;
-
-    float value(Board b) const {
-        Board t = transpose(b);
-        return row_table[(b >>  0) & 0xFFFF] + row_table[(b >> 16) & 0xFFFF]
-             + row_table[(b >> 32) & 0xFFFF] + row_table[(b >> 48) & 0xFFFF]
-             + row_table[(t >>  0) & 0xFFFF] + row_table[(t >> 16) & 0xFFFF]
-             + row_table[(t >> 32) & 0xFFFF] + row_table[(t >> 48) & 0xFFFF];
-    }
-};
-
-}
-
-struct NTupleEvaluator {
-    static constexpr bool score_units = true;
-    const ntuple::Network* net;
-    float value(Board b) const { return net->value(b); }
-};
-
-struct MlpEvaluator {
-    static constexpr bool score_units = true;
-    const mlp::Network* net;
-    float value(Board b) const { return net->value(b); }
-};
-
-template <class Eval>
-class Search {
-public:
-    Search(const Eval& eval, int tt_bits) : ev_(eval), mask_((size_t(1) << tt_bits) - 1) {
-        tt_.assign(mask_ + 1, Entry{});
-    }
-
-    int   depth      = 3;
-    float cutoff     = 3e-3f;
-    uint64_t leaves  = 0;
-    uint64_t visits  = 0;
-
-    int best_move(Board b) {
-        new_search();
-        int best_dir = -1;
-        float best_val = -1e30f;
-        for (int dir = 0; dir < 4; ++dir) {
-            MoveOut m = apply_move(dir, b);
-            if (!m.moved) continue;
-            float v = expect(m.board, depth, 1.0f);
-            if (Eval::score_units) v += float(m.reward);
-            if (v > best_val) { best_val = v; best_dir = dir; }
-        }
-        return best_dir;
-    }
-
-private:
-    struct Entry {
-        Board    board = ~Board(0);
-        float    value = 0.0f;
-        uint16_t stamp = 0;
-        uint8_t  depth = 0;
-    };
-
-    const Eval& ev_;
-    size_t mask_;
-    std::vector<Entry> tt_;
-    uint16_t stamp_ = 0;
-
-    void new_search() {
-        if (++stamp_ == 0) {
-            std::fill(tt_.begin(), tt_.end(), Entry{});
-            stamp_ = 1;
-        }
-    }
-
-    static inline size_t hash(Board b) {
-        uint64_t h = b * 0x9E3779B97F4A7C15ULL;
-        h ^= h >> 32;
-        h *= 0xD6E8FEB86659FD93ULL;
-        h ^= h >> 32;
-        return size_t(h);
-    }
-
-    float expect(Board b, int depth, float cprob) {
-        if (depth <= 0 || cprob < cutoff) {
-            ++leaves;
-            return ev_.value(b);
-        }
-
-        size_t slot = hash(b) & mask_;
-        Entry& e = tt_[slot];
-        if (e.board == b && e.stamp == stamp_ && e.depth >= depth) return e.value;
-
-        ++visits;
-        Board em = empty_mask(b);
-        int empties = __builtin_popcountll(em);
-        if (empties == 0) {
-            ++leaves;
-            return ev_.value(b);
-        }
-
-        float share = cprob / float(empties);
-        float total = 0.0f;
-        for (Board m = em; m; m &= m - 1) {
-            int shift = __builtin_ctzll(m);
-            total += 0.9f * max_node(b | (Board(1) << shift), depth - 1, share * 0.9f);
-            total += 0.1f * max_node(b | (Board(2) << shift), depth - 1, share * 0.1f);
-        }
-        float value = total / float(empties);
-
-        e.board = b;
-        e.value = value;
-        e.stamp = stamp_;
-        e.depth = uint8_t(depth);
-        return value;
-    }
-
-    float max_node(Board b, int depth, float cprob) {
-        float best = -1e30f;
-        for (int dir = 0; dir < 4; ++dir) {
-            MoveOut m = apply_move(dir, b);
-            if (!m.moved) continue;
-            float v = expect(m.board, depth, cprob);
-            if (Eval::score_units) v += float(m.reward);
-            if (v > best) best = v;
-        }
-        if (best == -1e30f) {
-            ++leaves;
-            return 0.0f;
-        }
-        return best;
-    }
-};
+#include "search.h"
 
 struct Options {
     int   games      = 1;
     int   depth      = 0;
     int   max_depth  = 4;
     int   tt_bits    = 21;
+    int   tt_ways    = 1;
+    bool  tt_keep    = false;
+    bool  tt_max     = false;
+    bool  tt_stats   = false;
     float cutoff     = 3e-3f;
     bool  headless   = false;
     bool  quiet      = false;
@@ -221,11 +44,14 @@ struct GameResult {
     int      moves = 0;
     uint64_t leaves = 0;
     double   seconds = 0.0;
+    uint64_t tt_probes = 0;
+    uint64_t tt_hits = 0;
+    uint64_t tt_collisions = 0;
 };
 
 template <class Eval>
 static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
-    Search<Eval> search(eval, o.tt_bits);
+    Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
 
     Board b = new_game();
@@ -256,7 +82,14 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
                           ui::c("\033[38;5;242m"), res.moves, search.depth,
                           secs > 0 ? double(search.leaves) / secs : 0.0,
                           ui::c("\033[0m"));
-            ui::draw(b, res.score, res.score, status, "solver playing   ·   ctrl-c to stop");
+            ui::Panel panel;
+            panel.score   = res.score;
+            panel.best    = res.score;
+            panel.moves   = res.moves;
+            panel.max_exp = max_exp(b);
+            panel.elapsed = secs;
+            panel.mode    = "solver";
+            ui::draw(b, panel, status, "solver playing   ·   ctrl-c to stop");
         }
 
         if (game_over(b)) break;
@@ -265,6 +98,9 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
     res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     res.max_exponent = max_exp(b);
     res.leaves = search.leaves;
+    res.tt_probes = search.tt_probes;
+    res.tt_hits = search.tt_hits;
+    res.tt_collisions = search.tt_collisions;
 
     if (o.headless)
         std::printf("GAMEOVER %llu %d %d\n", (unsigned long long)res.score,
@@ -275,7 +111,7 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
 
 template <class Eval>
 static void run_bestmove(const Eval& eval, const Options& o) {
-    Search<Eval> search(eval, o.tt_bits);
+    Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
     char line[64];
     while (std::fgets(line, sizeof(line), stdin)) {
@@ -303,7 +139,7 @@ static void run_probe(const Eval& eval) {
 
 template <class Eval>
 static void run_bench(const Eval& eval, const Options& o) {
-    Search<Eval> search(eval, o.tt_bits);
+    Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
 
     Board b = new_game();
@@ -327,6 +163,14 @@ static void run_bench(const Eval& eval, const Options& o) {
                 (unsigned long long)search.leaves, double(search.leaves) / secs / 1e6);
     std::printf("chance nodes   %llu expanded   (%.2f M/s)\n",
                 (unsigned long long)search.visits, double(search.visits) / secs / 1e6);
+
+    if (o.tt_stats) {
+        double rate = search.tt_probes > 0
+                    ? 100.0 * double(search.tt_hits) / double(search.tt_probes) : 0.0;
+        std::fprintf(stderr, "tt-stats probes=%llu hits=%llu collisions=%llu hit_rate=%.4f\n",
+                     (unsigned long long)search.tt_probes, (unsigned long long)search.tt_hits,
+                     (unsigned long long)search.tt_collisions, rate);
+    }
 }
 
 template <class Eval>
@@ -368,6 +212,17 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
                          g + 1, o.games, (unsigned long long)r.score,
                          tile_value(r.max_exponent));
         }
+    }
+
+    if (o.tt_stats) {
+        uint64_t probes = 0, hits = 0, collisions = 0;
+        for (auto& r : results) {
+            probes += r.tt_probes; hits += r.tt_hits; collisions += r.tt_collisions;
+        }
+        double rate = probes > 0 ? 100.0 * double(hits) / double(probes) : 0.0;
+        std::fprintf(stderr, "tt-stats probes=%llu hits=%llu collisions=%llu hit_rate=%.4f\n",
+                     (unsigned long long)probes, (unsigned long long)hits,
+                     (unsigned long long)collisions, rate);
     }
 
     if (o.headless || o.tsv) return;
@@ -426,6 +281,10 @@ int main(int argc, char* argv[]) {
         else if (arg("--depth")     && i + 1 < argc) o.depth      = std::atoi(argv[++i]);
         else if (arg("--max-depth") && i + 1 < argc) o.max_depth  = std::atoi(argv[++i]);
         else if (arg("--tt-bits")   && i + 1 < argc) o.tt_bits    = std::atoi(argv[++i]);
+        else if (arg("--tt-ways")   && i + 1 < argc) o.tt_ways    = std::atoi(argv[++i]);
+        else if (arg("--tt-keep"))   o.tt_keep  = true;
+        else if (arg("--tt-max"))    o.tt_max   = true;
+        else if (arg("--tt-stats"))  o.tt_stats = true;
         else if (arg("--cutoff")    && i + 1 < argc) o.cutoff     = float(std::atof(argv[++i]));
         else if (arg("--weights")   && i + 1 < argc) ntuple_path  = argv[++i];
         else if (arg("--mlp")       && i + 1 < argc) mlp_path     = argv[++i];
@@ -448,6 +307,10 @@ int main(int argc, char* argv[]) {
                 "  --max-depth N    cap for adaptive depth (default 4)\n"
                 "  --cutoff F       probability cutoff for branch pruning (default 3e-3)\n"
                 "  --tt-bits N      transposition table size, 2^N entries (default 21)\n"
+                "  --tt-ways N      entries per TT bucket: 1, 2, 4, or 8 (default 1, direct-mapped)\n"
+                "  --tt-keep        keep the TT across moves, not just within one (default off)\n"
+                "  --tt-max         also cache max-node values, not only chance nodes (default off)\n"
+                "  --tt-stats       print TT probes/hits/collisions/hit-rate to stderr when done\n"
                 "  --weights FILE   n-tuple weights (default ntuple.bin)\n"
                 "  --mlp FILE       use the dense MLP from train.py instead\n"
                 "  --heuristic      use the hand-tuned evaluator, no network\n"
@@ -464,6 +327,10 @@ int main(int argc, char* argv[]) {
     }
 
     o.tt_bits = std::max(10, std::min(26, o.tt_bits));
+    if (o.tt_ways != 1 && o.tt_ways != 2 && o.tt_ways != 4 && o.tt_ways != 8) {
+        std::fprintf(stderr, "solver: --tt-ways must be 1, 2, 4, or 8 (got %d)\n", o.tt_ways);
+        return 1;
+    }
     if (o.games < 1) {
         std::fprintf(stderr, "solver: --games must be >= 1\n");
         return 1;

@@ -1,0 +1,306 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+#include "board.h"
+#include "mlp.h"
+#include "ntuple.h"
+
+namespace heur {
+
+constexpr float LOST_PENALTY  = 200000.0f;
+constexpr float EMPTY_WEIGHT  = 270.0f;
+constexpr float MERGES_WEIGHT = 700.0f;
+constexpr float MONO_WEIGHT   = 47.0f;
+constexpr float MONO_POWER    = 4.0f;
+constexpr float SUM_WEIGHT    = 11.0f;
+constexpr float SUM_POWER     = 3.5f;
+
+inline float row_table[65536];
+
+inline void init() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    for (unsigned row = 0; row < 65536; ++row) {
+        int t[4];
+        for (int i = 0; i < 4; ++i) t[i] = int((row >> (i * 4)) & 0xF);
+
+        float sum = 0.0f;
+        int empty = 0, merges = 0, counter = 0;
+        for (int i = 0; i < 4; ++i) {
+            int rank = t[i];
+            sum += std::pow(float(rank), SUM_POWER);
+            if (rank == 0) {
+                ++empty;
+            } else {
+                if (counter > 0 && t[i - 1] == rank) ++counter;
+                else counter = 1;
+                if (counter == 2) { ++merges; counter = 0; }
+            }
+        }
+
+        float mono_left = 0.0f, mono_right = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            float a = std::pow(float(t[i]),     MONO_POWER);
+            float b = std::pow(float(t[i + 1]), MONO_POWER);
+            if (a > b) mono_left  += a - b;
+            else       mono_right += b - a;
+        }
+
+        row_table[row] = LOST_PENALTY
+                       + EMPTY_WEIGHT  * float(empty)
+                       + MERGES_WEIGHT * float(merges)
+                       - MONO_WEIGHT   * std::min(mono_left, mono_right)
+                       - SUM_WEIGHT    * sum;
+    }
+}
+
+struct Evaluator {
+    static constexpr bool score_units = false;
+
+    float value(Board b) const {
+        Board t = transpose(b);
+        return row_table[(b >>  0) & 0xFFFF] + row_table[(b >> 16) & 0xFFFF]
+             + row_table[(b >> 32) & 0xFFFF] + row_table[(b >> 48) & 0xFFFF]
+             + row_table[(t >>  0) & 0xFFFF] + row_table[(t >> 16) & 0xFFFF]
+             + row_table[(t >> 32) & 0xFFFF] + row_table[(t >> 48) & 0xFFFF];
+    }
+};
+
+}
+
+struct NTupleEvaluator {
+    static constexpr bool score_units = true;
+    const ntuple::Network* net;
+    float value(Board b) const { return net->value(b); }
+};
+
+struct MlpEvaluator {
+    static constexpr bool score_units = true;
+    const mlp::Network* net;
+    float value(Board b) const { return net->value(b); }
+};
+
+template <class Eval>
+class Search {
+public:
+    Search(const Eval& eval, int tt_bits, int tt_ways = 1, bool tt_keep = false,
+           bool tt_max = false, bool tt_stats = false)
+        : ev_(eval), mask_((size_t(1) << tt_bits) - 1), ways_(tt_ways),
+          keep_(tt_keep), tt_max_(tt_max), count_stats_(tt_stats) {
+        tt_.assign((mask_ + 1) * size_t(ways_), Entry{});
+    }
+
+    int   depth      = 3;
+    float cutoff     = 3e-3f;
+    uint64_t leaves  = 0;
+    uint64_t visits  = 0;
+
+    uint64_t tt_probes     = 0;
+    uint64_t tt_hits       = 0;
+    uint64_t tt_collisions = 0;
+
+    int best_move(Board b) {
+        float out[4];
+        bool  legal[4];
+        return best_move_values(b, out, legal);
+    }
+
+    int best_move_values(Board b, float* out, bool* legal) {
+        new_search();
+        int best_dir = -1;
+        float best_val = -1e30f;
+        for (int dir = 0; dir < 4; ++dir) {
+            MoveOut m = apply_move(dir, b);
+            legal[dir] = m.moved;
+            if (!m.moved) continue;
+            float v = expect(m.board, depth, 1.0f);
+            if (Eval::score_units) v += float(m.reward);
+            out[dir] = v;
+            if (v > best_val) { best_val = v; best_dir = dir; }
+        }
+        return best_dir;
+    }
+
+private:
+    struct Entry {
+        Board    board  = ~Board(0);
+        float    value  = 0.0f;
+        uint16_t stamp  = 0;
+        uint8_t  depth  = 0;
+        bool     is_max = false;
+    };
+    static_assert(sizeof(Entry) == 16,
+                  "is_max is meant to land in Entry's existing alignment "
+                  "padding; if this fires, the padding assumption above no "
+                  "longer holds on this target and tt-max is no longer free");
+
+    static constexpr Board kMaxNodeSalt = 0xBF58476D1CE4E5B9ULL;
+
+    const Eval& ev_;
+    size_t mask_;
+    int ways_;
+    std::vector<Entry> tt_;
+    uint16_t stamp_ = 0;
+    bool keep_;
+    bool tt_max_;
+    bool count_stats_;
+
+    void new_search() {
+        if (keep_) {
+            if (stamp_ == 0) stamp_ = 1;
+            return;
+        }
+        if (++stamp_ == 0) {
+            std::fill(tt_.begin(), tt_.end(), Entry{});
+            stamp_ = 1;
+        }
+    }
+
+    static inline size_t hash(Board b) {
+        uint64_t h = b * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 32;
+        h *= 0xD6E8FEB86659FD93ULL;
+        h ^= h >> 32;
+        return size_t(h);
+    }
+
+    float expect(Board b, int depth, float cprob) {
+        if (depth <= 0 || cprob < cutoff) {
+            ++leaves;
+            return ev_.value(b);
+        }
+
+        if (count_stats_) ++tt_probes;
+        size_t bucket = (hash(b) & mask_) * size_t(ways_);
+        Entry* target = nullptr;
+
+        if (ways_ == 1) {
+            Entry& e = tt_[bucket];
+            if (e.board == b && e.stamp == stamp_ && !e.is_max && e.depth >= depth) {
+                if (count_stats_) ++tt_hits;
+                return e.value;
+            }
+            if (count_stats_ && e.stamp == stamp_ && (e.board != b || e.is_max))
+                ++tt_collisions;
+            target = &e;
+        } else {
+            Entry* stale = nullptr;
+            Entry* same  = nullptr;
+            Entry* shallow = nullptr;
+            for (int i = 0; i < ways_; ++i) {
+                Entry& e = tt_[bucket + i];
+                if (e.stamp != stamp_) {
+                    if (!stale) stale = &e;
+                    continue;
+                }
+                if (e.board == b && !e.is_max) {
+                    if (e.depth >= depth) {
+                        if (count_stats_) ++tt_hits;
+                        return e.value;
+                    }
+                    same = &e;
+                    continue;
+                }
+                if (!shallow || e.depth < shallow->depth) shallow = &e;
+            }
+            target = same ? same : (stale ? stale : shallow);
+            if (count_stats_ && target == shallow) ++tt_collisions;
+        }
+
+        ++visits;
+        Board em = empty_mask(b);
+        int empties = __builtin_popcountll(em);
+        if (empties == 0) {
+            ++leaves;
+            return ev_.value(b);
+        }
+
+        float share = cprob / float(empties);
+        float total = 0.0f;
+        for (Board m = em; m; m &= m - 1) {
+            int shift = __builtin_ctzll(m);
+            total += 0.9f * max_node(b | (Board(1) << shift), depth - 1, share * 0.9f);
+            total += 0.1f * max_node(b | (Board(2) << shift), depth - 1, share * 0.1f);
+        }
+        float value = total / float(empties);
+
+        target->board  = b;
+        target->value  = value;
+        target->stamp  = stamp_;
+        target->depth  = uint8_t(depth);
+        target->is_max = false;
+        return value;
+    }
+
+    void store_max_entry(size_t bucket, Board b, int depth, float value) {
+        if (ways_ == 1) {
+            Entry& e = tt_[bucket];
+            if (count_stats_ && e.stamp == stamp_ && (e.board != b || !e.is_max))
+                ++tt_collisions;
+            e.board = b; e.value = value; e.stamp = stamp_;
+            e.depth = uint8_t(depth); e.is_max = true;
+            return;
+        }
+        Entry* stale = nullptr;
+        Entry* same  = nullptr;
+        Entry* shallow = nullptr;
+        for (int i = 0; i < ways_; ++i) {
+            Entry& e = tt_[bucket + i];
+            if (e.stamp != stamp_) {
+                if (!stale) stale = &e;
+                continue;
+            }
+            if (e.board == b && e.is_max) { same = &e; continue; }
+            if (!shallow || e.depth < shallow->depth) shallow = &e;
+        }
+        Entry* target = same ? same : (stale ? stale : shallow);
+        if (count_stats_ && target == shallow) ++tt_collisions;
+        target->board = b; target->value = value; target->stamp = stamp_;
+        target->depth = uint8_t(depth); target->is_max = true;
+    }
+
+    float max_node(Board b, int depth, float cprob) {
+        size_t bucket = 0;
+        if (tt_max_) {
+            if (count_stats_) ++tt_probes;
+            bucket = (hash(b ^ kMaxNodeSalt) & mask_) * size_t(ways_);
+            if (ways_ == 1) {
+                Entry& e = tt_[bucket];
+                if (e.board == b && e.stamp == stamp_ && e.is_max && e.depth >= depth) {
+                    if (count_stats_) ++tt_hits;
+                    return e.value;
+                }
+            } else {
+                for (int i = 0; i < ways_; ++i) {
+                    Entry& e = tt_[bucket + i];
+                    if (e.board == b && e.stamp == stamp_ && e.is_max && e.depth >= depth) {
+                        if (count_stats_) ++tt_hits;
+                        return e.value;
+                    }
+                }
+            }
+        }
+
+        float best = -1e30f;
+        for (int dir = 0; dir < 4; ++dir) {
+            MoveOut m = apply_move(dir, b);
+            if (!m.moved) continue;
+            float v = expect(m.board, depth, cprob);
+            if (Eval::score_units) v += float(m.reward);
+            if (v > best) best = v;
+        }
+        if (best == -1e30f) {
+            ++leaves;
+            best = 0.0f;
+        }
+
+        if (tt_max_) store_max_entry(bucket, b, depth, best);
+        return best;
+    }
+};
