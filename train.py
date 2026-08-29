@@ -211,7 +211,13 @@ def train(args):
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-5)
     sched = torch.optim.lr_scheduler.OneCycleLR(
         opt, max_lr=args.lr, total_steps=args.epochs * max(1, len(train_dl)))
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    if hasattr(torch.amp, "GradScaler"):
+        _scaler_cls = lambda **kw: torch.amp.GradScaler("cuda", **kw)
+        _autocast = lambda **kw: torch.amp.autocast("cuda", **kw)
+    else:
+        _scaler_cls = torch.cuda.amp.GradScaler
+        _autocast = torch.cuda.amp.autocast
+    scaler = _scaler_cls(enabled=(device.type == "cuda"))
     loss_fn = nn.SmoothL1Loss()
 
     best = float("inf")
@@ -223,7 +229,7 @@ def train(args):
         for xb, yb in train_dl:
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+            with _autocast(enabled=(device.type == "cuda")):
                 pred = model(encode(xb, args.arch, device)).squeeze(-1)
                 loss = loss_fn(pred, yb)
             opt.zero_grad(set_to_none=True)
