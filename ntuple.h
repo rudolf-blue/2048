@@ -29,9 +29,15 @@
 #include <utility>
 #include <vector>
 
-#include "board.h"
+#include "board_cfg.h"
 
 namespace ntuple {
+
+#ifdef TILE16
+inline int ntup_cell(Board b, int i) { int e = tile_at(b, i); return e < 16 ? e : 15; }
+#else
+inline int ntup_cell(Board b, int i) { return tile_at(b, i); }
+#endif
 
 constexpr int PATTERN_LEN = NTUPLE_LEN;
 constexpr int N_SYMMETRY  = 8;
@@ -211,10 +217,24 @@ struct Network {
         uint32_t idx = 0;
         const int* cells = cell[p][q];
         for (int k = 0; k < PATTERN_LEN; ++k)
-            idx |= uint32_t(tile_at(b, cells[k])) << (4 * k);
+            idx |= uint32_t(ntup_cell(b, cells[k])) << (4 * k);
         return idx;
     }
 
+#ifdef TILE16
+    static inline Board mirror_rows(Board x) {
+        Board out = 0;
+        for (int r = 0; r < 4; ++r)
+            out |= Board(reverse_row(uint32_t((x >> (20 * r)) & 0xFFFFF))) << (20 * r);
+        return out;
+    }
+    static inline Board reverse_rows(Board x) {
+        Board out = 0;
+        for (int r = 0; r < 4; ++r)
+            out |= ((x >> (20 * r)) & Board(0xFFFFF)) << (20 * (3 - r));
+        return out;
+    }
+#else
     static inline Board mirror_rows(Board x) {
         x = ((x & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL);
         return ((x & 0x00FF00FF00FF00FFULL) << 8) | ((x >> 8) & 0x00FF00FF00FF00FFULL);
@@ -223,6 +243,7 @@ struct Network {
         x = (x << 32) | (x >> 32);
         return ((x & 0x0000FFFF0000FFFFULL) << 16) | ((x >> 16) & 0x0000FFFF0000FFFFULL);
     }
+#endif
 
     static inline void symmetries(Board b, Board* sb) {
         const Board t  = transpose(b);
@@ -238,11 +259,20 @@ struct Network {
         sb[7] = t;
     }
 
+#ifdef TILE16
+    static inline uint32_t clamp15(uint32_t v) { return v < 16 ? v : 15; }
+    template <int P, size_t... K>
+    static inline uint32_t window_of(Board x, std::index_sequence<K...>) {
+        return (uint32_t(0) | ... |
+                (clamp15(uint32_t((x >> (5 * PATTERNS[P][K])) & 0x1F)) << (4 * K)));
+    }
+#else
     template <int P, size_t... K>
     static inline uint32_t window_of(Board x, std::index_sequence<K...>) {
         return (uint32_t(0) | ... |
                 (uint32_t((x >> (4 * PATTERNS[P][K])) & 0xF) << (4 * K)));
     }
+#endif
     template <int P>
     static inline uint32_t window(Board x) {
         return window_of<P>(x, std::make_index_sequence<PATTERN_LEN>{});

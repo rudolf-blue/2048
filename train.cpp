@@ -8,7 +8,7 @@
 #include <thread>
 #include <vector>
 
-#include "board.h"
+#include "board_cfg.h"
 #include "ntuple.h"
 
 struct BestMove {
