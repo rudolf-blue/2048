@@ -221,6 +221,7 @@ def train(args):
     loss_fn = nn.SmoothL1Loss()
 
     best = float("inf")
+    t_start = time.time()
     for epoch in range(1, args.epochs + 1):
         if sampler:
             sampler.set_epoch(epoch)
@@ -261,6 +262,12 @@ def train(args):
             if args.arch == "mlp":
                 export_mlp(raw, args.export)
 
+        if args.max_seconds and time.time() - t_start > args.max_seconds:
+            log(f"stopping at epoch {epoch}/{args.epochs}: "
+                f"{time.time()-t_start:.0f}s exceeds the {args.max_seconds:.0f}s budget "
+                f"-- THE LR SCHEDULE DID NOT COMPLETE")
+            break
+
     if distributed:
         dist.destroy_process_group()
     log(f"best val loss {best:.5f}")
@@ -288,6 +295,8 @@ def main():
     t.add_argument("--lr", type=float, default=3e-3)
     t.add_argument("--blocks", type=int, default=8, help="residual blocks (cnn only)")
     t.add_argument("--channels", type=int, default=256, help="channel width (cnn only)")
+    t.add_argument("--max-seconds", type=float, default=0,
+                   help="stop after this wall-clock budget (0 = run every epoch)")
     t.add_argument("--checkpoint", default="evaluator.pt")
     t.add_argument("--export", default="nn_weights.bin")
     t.set_defaults(func=train)
