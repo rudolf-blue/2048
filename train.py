@@ -195,12 +195,42 @@ def train(args):
     perm = torch.randperm(len(boards), generator=torch.Generator().manual_seed(0))
     val_idx, tr_idx = perm[:n_val], perm[n_val:]
 
-    train_ds = TensorDataset(boards[tr_idx], targets[tr_idx])
-    val_ds = TensorDataset(boards[val_idx], targets[val_idx])
-    sampler = DistributedSampler(train_ds) if distributed else None
-    train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=sampler is None,
-                          sampler=sampler, num_workers=2, pin_memory=True, drop_last=True)
-    val_dl = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
+    bs = args.batch_size
+    resident = False
+    if args.data_on_gpu != "never" and device.type == "cuda" and not distributed:
+        need = boards.numel() * 8 + targets.numel() * 4
+        room = torch.cuda.get_device_properties(0).total_memory
+        resident = args.data_on_gpu == "always" or need < 0.25 * room
+        if not resident:
+            log(f"corpus is {need/2**30:.1f} GB against a {room/2**30:.0f} GB card -- "
+                f"streaming it instead of keeping it resident")
+
+    if resident:
+        b_dev, t_dev = boards.to(device), targets.to(device)
+        tr_dev, val_dev = tr_idx.to(device), val_idx.to(device)
+        log(f"corpus resident on the card ({(b_dev.numel()*8 + t_dev.numel()*4)/2**30:.1f} GB)")
+
+        def train_batches():
+            p = tr_dev[torch.randperm(tr_dev.numel(), device=device)]
+            for i in range(0, p.numel() - bs + 1, bs):
+                j = p[i:i + bs]
+                yield b_dev[j], t_dev[j]
+
+        def val_batches():
+            for i in range(0, val_dev.numel(), bs):
+                j = val_dev[i:i + bs]
+                yield b_dev[j], t_dev[j]
+
+        steps_per_epoch = tr_dev.numel() // bs
+    else:
+        train_ds = TensorDataset(boards[tr_idx], targets[tr_idx])
+        val_ds = TensorDataset(boards[val_idx], targets[val_idx])
+        sampler = DistributedSampler(train_ds) if distributed else None
+        train_dl = DataLoader(train_ds, batch_size=bs, shuffle=sampler is None,
+                              sampler=sampler, num_workers=2, pin_memory=True, drop_last=True)
+        val_dl = DataLoader(val_ds, batch_size=bs, shuffle=False)
+        train_batches, val_batches = (lambda: train_dl), (lambda: val_dl)
+        steps_per_epoch = len(train_dl)
 
     model = build_model(args.arch, args.blocks, args.channels).to(device)
     n_params = sum(p.numel() for p in model.parameters())
@@ -210,7 +240,7 @@ def train(args):
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-5)
     sched = torch.optim.lr_scheduler.OneCycleLR(
-        opt, max_lr=args.lr, total_steps=args.epochs * max(1, len(train_dl)))
+        opt, max_lr=args.lr, total_steps=args.epochs * max(1, steps_per_epoch))
     if hasattr(torch.amp, "GradScaler"):
         _scaler_cls = lambda **kw: torch.amp.GradScaler("cuda", **kw)
         _autocast = lambda **kw: torch.amp.autocast("cuda", **kw)
@@ -221,13 +251,14 @@ def train(args):
     loss_fn = nn.SmoothL1Loss()
 
     best = float("inf")
+    rates = []
     t_start = time.time()
     for epoch in range(1, args.epochs + 1):
-        if sampler:
+        if not resident and sampler:
             sampler.set_epoch(epoch)
         model.train()
         t0, total, seen = time.time(), 0.0, 0
-        for xb, yb in train_dl:
+        for xb, yb in train_batches():
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
             with _autocast(enabled=(device.type == "cuda")):
@@ -244,16 +275,16 @@ def train(args):
         model.eval()
         vtotal, vseen = 0.0, 0
         with torch.no_grad():
-            for xb, yb in val_dl:
+            for xb, yb in val_batches():
                 xb, yb = xb.to(device), yb.to(device)
                 pred = model(encode(xb, args.arch, device)).squeeze(-1)
                 vtotal += loss_fn(pred, yb).item() * len(yb)
                 vseen += len(yb)
         vloss = vtotal / max(1, vseen)
 
+        rates.append(seen * world / max(1e-9, time.time() - t0))
         log(f"epoch {epoch:3d}/{args.epochs}  train {total/max(1,seen):.5f}  "
-            f"val {vloss:.5f}  ({time.time()-t0:.0f}s, "
-            f"{seen*world/max(1e-9, time.time()-t0):,.0f} pos/s)")
+            f"val {vloss:.5f}  ({time.time()-t0:.0f}s, {rates[-1]:,.0f} pos/s)")
 
         if rank == 0 and vloss < best:
             best = vloss
@@ -271,6 +302,8 @@ def train(args):
     if distributed:
         dist.destroy_process_group()
     log(f"best val loss {best:.5f}")
+    if rates:
+        log(f"realized {sum(rates)/len(rates):,.0f} positions/s over {len(rates)} epochs")
 
 
 def main():
@@ -295,6 +328,9 @@ def main():
     t.add_argument("--lr", type=float, default=3e-3)
     t.add_argument("--blocks", type=int, default=8, help="residual blocks (cnn only)")
     t.add_argument("--channels", type=int, default=256, help="channel width (cnn only)")
+    t.add_argument("--data-on-gpu", choices=["auto", "always", "never"], default="auto",
+                   help="keep the whole corpus in device memory (auto: when it is "
+                        "under a quarter of the card)")
     t.add_argument("--max-seconds", type=float, default=0,
                    help="stop after this wall-clock budget (0 = run every epoch)")
     t.add_argument("--checkpoint", default="evaluator.pt")
