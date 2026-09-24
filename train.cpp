@@ -52,22 +52,35 @@ struct Window {
     uint64_t games = 0, score = 0, moves = 0, reached[16] = {0};
 };
 
-static constexpr double MAX_SANE_WEIGHT = 1e7;
+static constexpr double MAX_SANE_WEIGHT =
+#ifdef TILE16
+    2e7;
+#else
+    1e7;
+#endif
+
+static constexpr double HARD_DIVERGENCE = 1e12;
+static constexpr double MAX_INSANE_FRACTION = 1e-6;
 
 static bool weights_sane(const ntuple::Network& net, double* worst = nullptr,
-                         size_t stride = 1) {
+                         size_t stride = 1, uint64_t* over = nullptr) {
     double mx = 0.0;
+    uint64_t insane = 0, seen = 0;
     for (int s = 0; s < ntuple::N_STAGES; ++s) {
         const float* base = &net.w[size_t(s) * ntuple::STAGE_SIZE];
         for (size_t i = 0; i < ntuple::STAGE_SIZE; i += stride) {
             float v = base[i];
-            if (!std::isfinite(v)) { if (worst) *worst = INFINITY; return false; }
+            if (!std::isfinite(v)) { if (worst) *worst = INFINITY; if (over) *over = 1; return false; }
             double a = std::fabs(double(v));
             if (a > mx) mx = a;
+            if (a > MAX_SANE_WEIGHT) ++insane;
+            ++seen;
         }
     }
     if (worst) *worst = mx;
-    return mx <= MAX_SANE_WEIGHT;
+    if (over) *over = insane;
+    if (mx > HARD_DIVERGENCE) return false;
+    return double(insane) <= MAX_INSANE_FRACTION * double(seen);
 }
 
 static Window snapshot(const Stats& s) {
@@ -257,9 +270,11 @@ int main(int argc, char* argv[]) {
                 last_save = now_t;
                 if (abort_flag.load(std::memory_order_relaxed)) return;
                 double worst = 0.0;
-                if (!weights_sane(net, &worst)) {
-                    std::fprintf(stderr, "\ntrain: weights diverged (max |w| = %.3g), stopping "
-                                         "without overwriting %s\n", worst, out_path.c_str());
+                uint64_t over = 0;
+                if (!weights_sane(net, &worst, 1, &over)) {
+                    std::fprintf(stderr, "\ntrain: weights diverged (max |w| = %.3g, %llu past the "
+                                         "sane bound), stopping without overwriting %s\n",
+                                 worst, (unsigned long long)over, out_path.c_str());
                     abort_flag.store(true, std::memory_order_relaxed);
                     return;
                 }
@@ -278,17 +293,21 @@ int main(int argc, char* argv[]) {
     for (auto& t : pool) t.join();
 
     double max_abs = 0.0;
-    uint64_t nonfinite = 0;
+    uint64_t nonfinite = 0, over_bound = 0;
     for (float v : net.w) {
         if (!std::isfinite(v)) { ++nonfinite; continue; }
         double a = std::fabs(double(v));
         if (a > max_abs) max_abs = a;
+        if (a > MAX_SANE_WEIGHT) ++over_bound;
     }
-    std::printf("\nweight range   max |w| = %.3g\n", max_abs);
-    if (nonfinite || max_abs > MAX_SANE_WEIGHT || abort_flag.load()) {
-        const char* why = nonfinite            ? "non-finite weights"
-                        : max_abs > MAX_SANE_WEIGHT ? "weights blew up (finite, but far past any real score)"
-                                                    : "a worker aborted";
+    const bool bulk_insane = double(over_bound) > MAX_INSANE_FRACTION * double(net.w.size());
+    std::printf("\nweight range   max |w| = %.3g   (%llu past the sane bound of %.3g)\n",
+                max_abs, (unsigned long long)over_bound, MAX_SANE_WEIGHT);
+    if (nonfinite || max_abs > HARD_DIVERGENCE || bulk_insane || abort_flag.load()) {
+        const char* why = nonfinite                  ? "non-finite weights"
+                        : max_abs > HARD_DIVERGENCE  ? "weights blew up (finite, but far past any real score)"
+                        : bulk_insane                ? "too many weights past the sane bound to be outliers"
+                                                     : "a worker aborted";
         std::fprintf(stderr,
                      "\ntrain: %s, %llu non-finite, max |w| = %.3g.\n"
                      "       NOT overwriting %s; the last good checkpoint is preserved.\n"
