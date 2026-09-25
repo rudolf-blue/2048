@@ -346,7 +346,11 @@ struct Network {
 
     void check_fast_symmetries() const {
         Board marker = 0;
+#ifdef TILE16
+        for (int i = 0; i < 16; ++i) marker |= Board(i) << (CELL_BITS * i);
+#else
         for (int i = 0; i < 16; ++i) marker |= Board(i) << (4 * i);
+#endif
         Board sb[N_SYMMETRY];
         symmetries(marker, sb);
         uint32_t got[N_PATTERNS][N_SYMMETRY];
