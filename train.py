@@ -65,7 +65,7 @@ def generate(args):
     n_workers = max(1, min(args.workers, args.games))
     base, extra = divmod(args.games, n_workers)
     counts = [base + (1 if i < extra else 0) for i in range(n_workers)]
-    jobs = [(args.solver, c, args.depth, weights, 1000 + i)
+    jobs = [(args.solver, c, args.depth, weights, args.seed_base + i)
             for i, c in enumerate(counts) if c > 0]
 
     t0 = time.time()
@@ -318,6 +318,9 @@ def main():
     g.add_argument("--depth", type=int, default=0)
     g.add_argument("--weights", default="ntuple.bin")
     g.add_argument("--out", default="data")
+    g.add_argument("--seed-base", type=int, default=1000,
+                   help="worker i plays with seed SEED_BASE+i; vary it between "
+                        "calls or they replay identical games")
     g.set_defaults(func=generate)
 
     t = sub.add_parser("train", help="train the dense evaluator")
