@@ -52,15 +52,9 @@ struct Window {
     uint64_t games = 0, score = 0, moves = 0, reached[16] = {0};
 };
 
-static constexpr double MAX_SANE_WEIGHT =
-#ifdef TILE16
-    2e7;
-#else
-    1e7;
-#endif
+static constexpr double MAX_SANE_WEIGHT = 1e7;
 
 static constexpr double HARD_DIVERGENCE = 1e12;
-static constexpr double MAX_INSANE_FRACTION = 1e-6;
 
 static bool weights_sane(const ntuple::Network& net, double* worst = nullptr,
                          size_t stride = 1, uint64_t* over = nullptr) {
@@ -79,8 +73,8 @@ static bool weights_sane(const ntuple::Network& net, double* worst = nullptr,
     }
     if (worst) *worst = mx;
     if (over) *over = insane;
-    if (mx > HARD_DIVERGENCE) return false;
-    return double(insane) <= MAX_INSANE_FRACTION * double(seen);
+    (void)seen;
+    return mx <= MAX_SANE_WEIGHT;
 }
 
 static Window snapshot(const Stats& s) {
@@ -300,18 +294,19 @@ int main(int argc, char* argv[]) {
         if (a > max_abs) max_abs = a;
         if (a > MAX_SANE_WEIGHT) ++over_bound;
     }
-    const bool bulk_insane = double(over_bound) > MAX_INSANE_FRACTION * double(net.w.size());
+    const bool past_bound = over_bound > 0;
     std::printf("\nweight range   max |w| = %.3g   (%llu past the sane bound of %.3g)\n",
                 max_abs, (unsigned long long)over_bound, MAX_SANE_WEIGHT);
-    if (nonfinite || max_abs > HARD_DIVERGENCE || bulk_insane || abort_flag.load()) {
+    if (nonfinite || max_abs > HARD_DIVERGENCE || past_bound || abort_flag.load()) {
         const char* why = nonfinite                  ? "non-finite weights"
                         : max_abs > HARD_DIVERGENCE  ? "weights blew up (finite, but far past any real score)"
-                        : bulk_insane                ? "too many weights past the sane bound to be outliers"
+                        : past_bound                 ? "weights past the sane bound (the distribution is inflating)"
                                                      : "a worker aborted";
         std::fprintf(stderr,
                      "\ntrain: %s, %llu non-finite, max |w| = %.3g.\n"
                      "       NOT overwriting %s; the last good checkpoint is preserved.\n"
-                     "       Lower --alpha or the thread count.\n",
+                     "       Lower --alpha or the thread count. netscan.py on the last few\n"
+                     "       snapshots will show whether mean |w| has been climbing.\n",
                      why, (unsigned long long)nonfinite, max_abs, out_path.c_str());
         return 2;
     }
