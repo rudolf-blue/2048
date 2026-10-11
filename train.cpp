@@ -37,19 +37,20 @@ struct Stats {
     std::atomic<uint64_t> games{0};
     std::atomic<uint64_t> score_sum{0};
     std::atomic<uint64_t> moves_sum{0};
-    std::atomic<uint64_t> reached[16];
+    static constexpr int MAX_EXP_BUCKETS = 18;
+    std::atomic<uint64_t> reached[MAX_EXP_BUCKETS];
     Stats() { for (auto& r : reached) r.store(0); }
 
     void record(uint64_t score, int moves, int max_e) {
         games.fetch_add(1, std::memory_order_relaxed);
         score_sum.fetch_add(score, std::memory_order_relaxed);
         moves_sum.fetch_add(uint64_t(moves), std::memory_order_relaxed);
-        if (max_e < 16) reached[max_e].fetch_add(1, std::memory_order_relaxed);
+        if (max_e < MAX_EXP_BUCKETS) reached[max_e].fetch_add(1, std::memory_order_relaxed);
     }
 };
 
 struct Window {
-    uint64_t games = 0, score = 0, moves = 0, reached[16] = {0};
+    uint64_t games = 0, score = 0, moves = 0, reached[Stats::MAX_EXP_BUCKETS] = {0};
 };
 
 static constexpr double MAX_SANE_WEIGHT = 1e7;
@@ -82,7 +83,7 @@ static Window snapshot(const Stats& s) {
     w.games = s.games.load();
     w.score = s.score_sum.load();
     w.moves = s.moves_sum.load();
-    for (int i = 0; i < 16; ++i) w.reached[i] = s.reached[i].load();
+    for (int i = 0; i < Stats::MAX_EXP_BUCKETS; ++i) w.reached[i] = s.reached[i].load();
     return w;
 }
 
@@ -267,9 +268,9 @@ int main(int argc, char* argv[]) {
                                 (unsigned long long)now.games,
                                 double(now.score - last.score) / double(dg),
                                 double(now.moves - last.moves) / double(dg));
-                    for (int e = 15; e >= 10; --e) {
+                    for (int e = Stats::MAX_EXP_BUCKETS - 1; e >= 10; --e) {
                         uint64_t hits = 0;
-                        for (int k = e; k < 16; ++k) hits += now.reached[k] - last.reached[k];
+                        for (int k = e; k < Stats::MAX_EXP_BUCKETS; ++k) hits += now.reached[k] - last.reached[k];
                         if (hits) std::printf("%d:%.0f%% ", tile_value(e), 100.0 * double(hits) / double(dg));
                     }
                     std::printf("  %.0f games/s\n", secs > 0 ? double(dg) / secs : 0.0);
