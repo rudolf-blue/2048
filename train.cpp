@@ -104,6 +104,8 @@ int main(int argc, char* argv[]) {
     std::string out_path  = "ntuple.bin";
     std::string tc_hist_path;
     std::string resume_path;
+    bool tc_state = true;
+    bool tc_state_every_save = false;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -121,6 +123,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--terminal-penalty") && i + 1 < argc) terminal_penalty = float(std::atof(argv[++i]));
         else if (arg("--min-save-seconds") && i + 1 < argc) min_save_seconds = std::atof(argv[++i]);
         else if (arg("--tc-hist") && i + 1 < argc) tc_hist_path = argv[++i];
+        else if (arg("--no-tc-state")) tc_state = false;
+        else if (arg("--tc-state-every-save")) tc_state_every_save = true;
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -137,7 +141,10 @@ int main(int argc, char* argv[]) {
                 "  --min-save-seconds F  never checkpoint more often than this (default 300)\n"
                 "  --seed N         seed all workers reproducibly\n"
                 "  --tc-hist FILE   on exit, write the histogram of temporal-coherence\n"
-                "                   step ratios |net|/|abs| (256 bins over [0,1])\n", argv[0]);
+                "                   step ratios |net|/|abs| (256 bins over [0,1])\n"
+                "  --no-tc-state    do not load or save the FILE.tc accumulator sidecar\n"
+                "  --tc-state-every-save  write the sidecar at every checkpoint, not just\n"
+                "                   the last one (2x the weight file each time)\n", argv[0]);
             return 0;
         }
     }
@@ -154,10 +161,28 @@ int main(int argc, char* argv[]) {
     if (use_tc) net.enable_tc();
     if (!resume_path.empty()) {
         std::string err;
-        if (net.load(resume_path, &err))
+        if (net.load(resume_path, &err)) {
             std::printf("resuming from %s\n", resume_path.c_str());
-        else
+            if (use_tc && tc_state) {
+                std::string tcp = ntuple::Network::tc_path(resume_path), tcerr;
+                switch (net.load_tc(tcp, &tcerr)) {
+                case ntuple::Network::TcLoad::Loaded:
+                    std::printf("resuming accumulators from %s\n", tcp.c_str());
+                    break;
+                case ntuple::Network::TcLoad::Absent:
+                    std::printf("no accumulator sidecar at %s, TC starts from zero "
+                                "(first update per weight damped to %.2f, full step after)\n",
+                                tcp.c_str(), net.resume_rate);
+                    break;
+                case ntuple::Network::TcLoad::Rejected:
+                    std::fprintf(stderr, "train: ignoring accumulator sidecar (%s), "
+                                         "starting them from zero\n", tcerr.c_str());
+                    break;
+                }
+            }
+        } else {
             std::printf("could not resume (%s), starting from zero\n", err.c_str());
+        }
     }
 
     double weights_mb = double(net.w.size() * sizeof(float)) / (1024.0 * 1024.0);
@@ -277,6 +302,8 @@ int main(int argc, char* argv[]) {
                     std::printf("         seeded %d new stage%s from the stage below\n",
                                 promoted, promoted == 1 ? "" : "s");
                 net.save(out_path);
+                if (use_tc && tc_state && tc_state_every_save)
+                    net.save_tc(ntuple::Network::tc_path(out_path));
             }
         }
     };
@@ -314,6 +341,14 @@ int main(int argc, char* argv[]) {
     if (!net.save(out_path)) {
         std::fprintf(stderr, "train: failed to write %s\n", out_path.c_str());
         return 1;
+    }
+    if (use_tc && tc_state) {
+        std::string tcp = ntuple::Network::tc_path(out_path);
+        if (net.save_tc(tcp))
+            std::printf("accumulators   %s (%.0f MB)\n", tcp.c_str(), 2 * weights_mb);
+        else
+            std::fprintf(stderr, "train: failed to write %s, the weights are safe, "
+                                 "the next resume just starts TC from zero\n", tcp.c_str());
     }
 
     if (!tc_hist_path.empty() && net.tc) {

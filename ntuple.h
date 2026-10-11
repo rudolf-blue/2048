@@ -551,6 +551,112 @@ struct Network {
         trained = true;
         return true;
     }
+
+    static constexpr uint32_t TC_MAGIC   = 0x41435450;
+    static constexpr uint32_t TC_VERSION = 1;
+
+    enum class TcLoad { Loaded, Absent, Rejected };
+
+    static std::string tc_path(const std::string& net_path) { return net_path + ".tc"; }
+
+    bool save_tc(const std::string& path) const {
+        if (!tc) return false;
+        std::lock_guard<std::mutex> guard(io_mutex);
+        std::string tmp = path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        uint32_t head[6] = {TC_MAGIC, TC_VERSION, uint32_t(N_PATTERNS),
+                            uint32_t(PATTERN_LEN), uint32_t(N_STAGES),
+                            uint32_t(sizeof(TcPair))};
+        uint64_t pairs = uint64_t(tc_acc.size());
+        bool ok = std::fwrite(head, sizeof(head), 1, f) == 1;
+        ok = ok && std::fwrite(&pairs, sizeof(pairs), 1, f) == 1;
+        const size_t CHUNK = size_t(1) << 23;
+        for (size_t off = 0; ok && off < tc_acc.size(); off += CHUNK) {
+            size_t n = std::min(CHUNK, tc_acc.size() - off);
+            ok = std::fwrite(tc_acc.data() + off, sizeof(TcPair), n, f) == n;
+        }
+        ok = (std::fclose(f) == 0) && ok;
+        if (!ok) { std::remove(tmp.c_str()); return false; }
+        return std::rename(tmp.c_str(), path.c_str()) == 0;
+    }
+
+    TcLoad load_tc(const std::string& path, std::string* err = nullptr) {
+        if (!tc) {
+            if (err) *err = "temporal coherence is disabled";
+            return TcLoad::Rejected;
+        }
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return TcLoad::Absent;
+        auto reject = [&](const std::string& msg) {
+            if (err) *err = msg;
+            std::fclose(f);
+            std::fill(tc_acc.begin(), tc_acc.end(), TcPair{0.0f, 0.0f});
+            return TcLoad::Rejected;
+        };
+
+        uint32_t head[6] = {0, 0, 0, 0, 0, 0};
+        uint64_t pairs = 0;
+        if (std::fread(head, sizeof(head), 1, f) != 1 ||
+            std::fread(&pairs, sizeof(pairs), 1, f) != 1)
+            return reject(path + " is truncated");
+        if (head[0] != TC_MAGIC)
+            return reject(path + " is not a temporal-coherence sidecar");
+        if (head[1] != TC_VERSION)
+            return reject(path + " has an incompatible sidecar version");
+        if (head[2] != uint32_t(N_PATTERNS) || head[3] != uint32_t(PATTERN_LEN) ||
+            head[5] != uint32_t(sizeof(TcPair)) ||
+            head[4] == 0 || head[4] > uint32_t(N_STAGES) ||
+            pairs != uint64_t(head[4]) * uint64_t(STAGE_SIZE)) {
+            char buf[280];
+            std::snprintf(buf, sizeof(buf),
+                          "%s holds %u patterns x %u cells x %u stages, %u-byte pairs, "
+                          "%llu pairs; this build expects %d x %d x 1..%d, %zu-byte pairs",
+                          path.c_str(), head[2], head[3], head[4], head[5],
+                          (unsigned long long)pairs, N_PATTERNS, PATTERN_LEN, N_STAGES,
+                          sizeof(TcPair));
+            return reject(buf);
+        }
+
+        const long body = long(sizeof(TcPair)) * long(pairs);
+        const long here = std::ftell(f);
+        if (here < 0 || std::fseek(f, 0, SEEK_END) != 0)
+            return reject(path + " is not seekable");
+        const long end = std::ftell(f);
+        if (end - here != body)
+            return reject(path + (end - here < body ? " is truncated"
+                                                    : " has trailing bytes"));
+        if (std::fseek(f, here, SEEK_SET) != 0) return reject(path + " is not seekable");
+
+        const size_t CHUNK = size_t(1) << 23;
+        for (size_t off = 0; off < size_t(pairs); off += CHUNK) {
+            size_t n = std::min(CHUNK, size_t(pairs) - off);
+            if (std::fread(tc_acc.data() + off, sizeof(TcPair), n, f) != n)
+                return reject(path + " could not be read");
+        }
+        std::fclose(f);
+
+        const int file_stages = int(head[4]);
+        for (int s = file_stages; s < N_STAGES; ++s)
+            std::memcpy(&tc_acc[size_t(s) * STAGE_SIZE], &tc_acc[size_t(s - 1) * STAGE_SIZE],
+                        STAGE_SIZE * sizeof(TcPair));
+
+        uint64_t scrubbed = 0;
+        for (auto& a : tc_acc) {
+            if (std::isfinite(a.net) && std::isfinite(a.abs) && a.abs >= 0.0f) continue;
+            a = TcPair{0.0f, 0.0f};
+            ++scrubbed;
+        }
+        if (scrubbed)
+            std::fprintf(stderr, "ntuple: zeroed %llu non-finite accumulator pair%s from %s\n",
+                         (unsigned long long)scrubbed, scrubbed == 1 ? "" : "s", path.c_str());
+        if (file_stages < N_STAGES)
+            std::fprintf(stderr, "ntuple: grew %d-stage accumulator sidecar to %d stages\n",
+                         file_stages, N_STAGES);
+
+        resume_rate = 1.0f;
+        return TcLoad::Loaded;
+    }
 };
 
 }
