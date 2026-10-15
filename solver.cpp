@@ -2,7 +2,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "board_cfg.h"
@@ -15,6 +17,9 @@
 
 struct Options {
     int   games      = 1;
+    int   workers    = 1;
+    uint64_t seed    = 0;
+    bool  seeded     = false;
     int   depth      = 0;
     int   max_depth  = 4;
     int   tt_bits    = 21;
@@ -177,7 +182,31 @@ static void run_bench(const Eval& eval, const Options& o) {
 }
 
 template <class Eval>
+static void run_workers(const Eval& eval, const Options& o) {
+    std::mutex out;
+    auto start = std::chrono::steady_clock::now();
+    auto work = [&](int w) {
+        if (o.seeded) seed_rng(o.seed + uint64_t(w) * 7919);
+        for (int g = 0; g < o.games; ++g) {
+            if (o.max_seconds > 0.0 && g > 0 &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+                    > o.max_seconds)
+                break;
+            GameResult r = play_game(eval, o, false);
+            std::lock_guard<std::mutex> lk(out);
+            std::printf("%llu\t%d\t%d\t%.2f\n", (unsigned long long)r.score,
+                        r.max_exponent, r.moves, r.seconds);
+            std::fflush(stdout);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int w = 1; w <= o.workers; ++w) pool.emplace_back(work, w);
+    for (auto& t : pool) t.join();
+}
+
+template <class Eval>
 static void run_games(const Eval& eval, const Options& o, const char* eval_name) {
+    if (o.workers > 1) { run_workers(eval, o); return; }
     if (o.games == 1 && !o.headless && !o.quiet) {
         ui::hide_cursor();
         ui::clear_screen();
@@ -293,7 +322,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--cutoff")    && i + 1 < argc) o.cutoff     = float(std::atof(argv[++i]));
         else if (arg("--weights")   && i + 1 < argc) ntuple_path  = argv[++i];
         else if (arg("--mlp")       && i + 1 < argc) mlp_path     = argv[++i];
-        else if (arg("--seed")      && i + 1 < argc) seed_rng(std::strtoull(argv[++i], nullptr, 10));
+        else if (arg("--seed")      && i + 1 < argc) { o.seed = std::strtoull(argv[++i], nullptr, 10); o.seeded = true; seed_rng(o.seed); }
+        else if (arg("--workers")   && i + 1 < argc) o.workers    = std::atoi(argv[++i]);
         else if (arg("--bench-moves") && i + 1 < argc) o.bench_moves = std::atoi(argv[++i]);
         else if (arg("--heuristic")) force_heuristic = true;
         else if (arg("--headless"))  { o.headless = true; o.quiet = true; }
@@ -322,6 +352,7 @@ int main(int argc, char* argv[]) {
                 "  --headless       emit the S/GAMEOVER training protocol\n"
                 "  --tsv            one line per game: score, max exponent, moves, seconds\n"
                 "  --max-seconds F  stop starting new games after F seconds, finish the current one\n"
+                "  --workers K      K threads, one network: thread i is seed + i*7919 (tsv out)\n"
                 "  --bench          measure search throughput\n"
                 "  --probe          read hex boards on stdin, print evaluator values\n"
                 "  --bestmove       read hex boards on stdin, print the chosen move\n"
@@ -334,6 +365,10 @@ int main(int argc, char* argv[]) {
     o.tt_bits = std::max(10, std::min(26, o.tt_bits));
     if (o.tt_ways != 1 && o.tt_ways != 2 && o.tt_ways != 4 && o.tt_ways != 8) {
         std::fprintf(stderr, "solver: --tt-ways must be 1, 2, 4, or 8 (got %d)\n", o.tt_ways);
+        return 1;
+    }
+    if (o.workers > 1 && !o.tsv) {
+        std::fprintf(stderr, "solver: --workers prints per-game lines only; add --tsv\n");
         return 1;
     }
     if (o.games < 1) {
