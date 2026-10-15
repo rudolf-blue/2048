@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <vector>
 
-#include "board.h"
+#include "board_cfg.h"
+#ifndef TILE16
 #include "mlp.h"
+#endif
 #include "ntuple.h"
 
+#ifndef TILE16
 namespace heur {
 
 constexpr float LOST_PENALTY  = 200000.0f;
@@ -74,17 +77,21 @@ struct Evaluator {
 
 }
 
+#endif
+
 struct NTupleEvaluator {
     static constexpr bool score_units = true;
     const ntuple::Network* net;
     float value(Board b) const { return net->value(b); }
 };
 
+#ifndef TILE16
 struct MlpEvaluator {
     static constexpr bool score_units = true;
     const mlp::Network* net;
     float value(Board b) const { return net->value(b); }
 };
+#endif
 
 template <class Eval>
 class Search {
@@ -135,10 +142,12 @@ private:
         uint8_t  depth  = 0;
         bool     is_max = false;
     };
+#ifndef TILE16
     static_assert(sizeof(Entry) == 16,
                   "is_max is meant to land in Entry's existing alignment "
                   "padding; if this fires, the padding assumption above no "
                   "longer holds on this target and tt-max is no longer free");
+#endif
 
     static constexpr Board kMaxNodeSalt = 0xBF58476D1CE4E5B9ULL;
 
@@ -163,7 +172,11 @@ private:
     }
 
     static inline size_t hash(Board b) {
+#ifdef TILE16
+        uint64_t h = (uint64_t(b) ^ (uint64_t(b >> 64) * 0xC2B2AE3D27D4EB4FULL)) * 0x9E3779B97F4A7C15ULL;
+#else
         uint64_t h = b * 0x9E3779B97F4A7C15ULL;
+#endif
         h ^= h >> 32;
         h *= 0xD6E8FEB86659FD93ULL;
         h ^= h >> 32;
@@ -215,7 +228,7 @@ private:
 
         ++visits;
         Board em = empty_mask(b);
-        int empties = __builtin_popcountll(em);
+        int empties = board_popcount(em);
         if (empties == 0) {
             ++leaves;
             return ev_.value(b);
@@ -224,7 +237,7 @@ private:
         float share = cprob / float(empties);
         float total = 0.0f;
         for (Board m = em; m; m &= m - 1) {
-            int shift = __builtin_ctzll(m);
+            int shift = board_ctz(m);
             total += 0.9f * max_node(b | (Board(1) << shift), depth - 1, share * 0.9f);
             total += 0.1f * max_node(b | (Board(2) << shift), depth - 1, share * 0.1f);
         }

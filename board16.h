@@ -143,6 +143,19 @@ inline Board transpose(Board b) {
     return out;
 }
 
+inline Board empty_mask(Board b) {
+    Board m = 0;
+    for (int i = 0; i < 16; ++i) if (tile_at(b, i) == 0) m |= Board(1) << (i * CELL_BITS);
+    return m;
+}
+
+inline int board_popcount(Board m) {
+    return __builtin_popcountll(uint64_t(m)) + __builtin_popcountll(uint64_t(m >> 64));
+}
+inline int board_ctz(Board m) {
+    return uint64_t(m) ? __builtin_ctzll(uint64_t(m)) : 64 + __builtin_ctzll(uint64_t(m >> 64));
+}
+
 inline int count_empty(Board b) {
     int n = 0;
     for (int i = 0; i < 16; ++i) if (tile_at(b, i) == 0) ++n;

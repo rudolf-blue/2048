@@ -5,7 +5,7 @@ ARCH := $(shell $(CXX) -march=native -x c++ -c /dev/null -o /dev/null 2>/dev/nul
 LEN ?= 6
 NET = -DNTUPLE_LEN=$(LEN) -DNTUPLE_STAGES=5
 HEADERS = $(wildcard *.h)
-TESTS = tests/test_board tests/test_ntuple
+TESTS = tests/test_board tests/test_ntuple tests/test_search16
 
 all: 2048 solver train
 

@@ -5,8 +5,10 @@
 #include <string>
 #include <vector>
 
-#include "board.h"
+#include "board_cfg.h"
+#ifndef TILE16
 #include "mlp.h"
+#endif
 #include "ntuple.h"
 #include "render.h"
 #include "search.h"
@@ -190,7 +192,7 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
     std::vector<GameResult> results;
     uint64_t total_score = 0, total_leaves = 0;
     double total_secs = 0.0;
-    int hist[16] = {0};
+    int hist[17] = {0};
 
     auto batch_start = std::chrono::steady_clock::now();
     for (int g = 0; g < o.games; ++g) {
@@ -203,7 +205,7 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
         total_score  += r.score;
         total_leaves += r.leaves;
         total_secs   += r.seconds;
-        if (r.max_exponent < 16) ++hist[r.max_exponent];
+        if (r.max_exponent < 17) ++hist[r.max_exponent];
         if (o.tsv) {
             std::printf("%llu\t%d\t%d\t%.2f\n", (unsigned long long)r.score,
                         r.max_exponent, r.moves, r.seconds);
@@ -251,7 +253,7 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
 
     std::printf("reach rate     ");
     int cumulative = 0;
-    for (int e = 15; e >= 7; --e) {
+    for (int e = 16; e >= 7; --e) {
         cumulative += hist[e];
         if (cumulative == 0) continue;
         std::printf("%d:%.0f%%  ", tile_value(e), 100.0 * cumulative / double(played));
@@ -269,7 +271,9 @@ static void dispatch(const Eval& eval, const Options& o, const char* name) {
 
 int main(int argc, char* argv[]) {
     init_tables();
+#ifndef TILE16
     heur::init();
+#endif
 
     Options o;
     std::string ntuple_path = "ntuple.bin";
@@ -337,6 +341,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+#ifdef TILE16
+    if (force_heuristic || !mlp_path.empty()) {
+        std::fprintf(stderr, "solver: the TILE16 build evaluates n-tuple weights only\n");
+        return 1;
+    }
+#else
     if (force_heuristic) {
         dispatch(heur::Evaluator{}, o, "heuristic");
         return 0;
@@ -353,6 +363,7 @@ int main(int argc, char* argv[]) {
         dispatch(MlpEvaluator{&net}, o, "mlp");
         return 0;
     }
+#endif
 
     static ntuple::Network net;
     std::string err;
@@ -360,10 +371,15 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "solver: loaded n-tuple weights from %s\n", ntuple_path.c_str());
         dispatch(NTupleEvaluator{&net}, o, "n-tuple");
     } else {
+#ifdef TILE16
+        std::fprintf(stderr, "solver: %s\n", err.c_str());
+        return 1;
+#else
         std::fprintf(stderr, "solver: %s, falling back to the heuristic evaluator\n"
                              "        train a network with:  make train && ./train --games 50000\n",
                      err.c_str());
         dispatch(heur::Evaluator{}, o, "heuristic (untrained)");
+#endif
     }
     return 0;
 }

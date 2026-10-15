@@ -144,6 +144,9 @@ inline int count_empty(Board b) {
     return __builtin_popcountll(empty_mask(b));
 }
 
+inline int board_popcount(Board m) { return __builtin_popcountll(m); }
+inline int board_ctz(Board m)      { return __builtin_ctzll(m); }
+
 inline int count_distinct(Board b) {
     uint32_t seen = 0;
     for (int i = 0; i < 16; ++i) seen |= 1u << tile_at(b, i);

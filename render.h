@@ -5,7 +5,7 @@
 #include <cstring>
 #include <string>
 
-#include "board.h"
+#include "board_cfg.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -94,7 +94,7 @@ inline const char* tile_paint(int e) {
     static char buf[32];
     if (!color_on()) return "";
     std::snprintf(buf, sizeof(buf), "\033[48;5;%dm\033[38;5;%dm",
-                  detail::g_palette->bg[e], detail::g_palette->fg[e]);
+                  detail::g_palette->bg[e < 16 ? e : 15], detail::g_palette->fg[e < 16 ? e : 15]);
     return buf;
 }
 
