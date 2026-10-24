@@ -107,6 +107,9 @@ int main(int argc, char* argv[]) {
     std::string resume_path;
     bool tc_state = true;
     bool tc_state_every_save = false;
+    double tc_save_seconds = 0.0;
+    double tc_warmup_seconds = 0.0;
+    float    l2 = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -126,6 +129,9 @@ int main(int argc, char* argv[]) {
         else if (arg("--tc-hist") && i + 1 < argc) tc_hist_path = argv[++i];
         else if (arg("--no-tc-state")) tc_state = false;
         else if (arg("--tc-state-every-save")) tc_state_every_save = true;
+        else if (arg("--tc-save-seconds") && i + 1 < argc) tc_save_seconds = std::atof(argv[++i]);
+        else if (arg("--tc-warmup-seconds") && i + 1 < argc) tc_warmup_seconds = std::atof(argv[++i]);
+        else if (arg("--l2") && i + 1 < argc) l2 = float(std::atof(argv[++i]));
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -145,7 +151,11 @@ int main(int argc, char* argv[]) {
                 "                   step ratios |net|/|abs| (256 bins over [0,1])\n"
                 "  --no-tc-state    do not load or save the FILE.tc accumulator sidecar\n"
                 "  --tc-state-every-save  write the sidecar at every checkpoint, not just\n"
-                "                   the last one (2x the weight file each time)\n", argv[0]);
+                "                   the last one (2x the weight file each time)\n"
+                "  --tc-save-seconds F  write the sidecar with a checkpoint at most every F seconds\n"
+                "  --tc-warmup-seconds F  on a resume without a sidecar, play F seconds with the\n"
+                "                   weights frozen so the accumulators fill first\n"
+                "  --l2 F           pull each updated weight toward 0 by alpha*F*w (default 0)\n", argv[0]);
             return 0;
         }
     }
@@ -159,7 +169,9 @@ int main(int argc, char* argv[]) {
 
     static ntuple::Network net;
     net.tc_decay = tc_decay;
+    net.l2 = l2;
     if (use_tc) net.enable_tc();
+    bool warm = false;
     if (!resume_path.empty()) {
         std::string err;
         if (net.load(resume_path, &err)) {
@@ -171,11 +183,13 @@ int main(int argc, char* argv[]) {
                     std::printf("resuming accumulators from %s\n", tcp.c_str());
                     break;
                 case ntuple::Network::TcLoad::Absent:
+                    warm = true;
                     std::printf("no accumulator sidecar at %s, TC starts from zero "
                                 "(first update per weight damped to %.2f, full step after)\n",
                                 tcp.c_str(), net.resume_rate);
                     break;
                 case ntuple::Network::TcLoad::Rejected:
+                    warm = true;
                     std::fprintf(stderr, "train: ignoring accumulator sidecar (%s), "
                                          "starting them from zero\n", tcerr.c_str());
                     break;
@@ -194,9 +208,15 @@ int main(int argc, char* argv[]) {
     std::printf("memory         %.0f MB weights", weights_mb);
     if (use_tc) std::printf(" + %.0f MB temporal-coherence accumulators", 2 * weights_mb);
     std::printf("\n");
-    std::printf("training       %llu games, alpha %.2f%s, %d thread%s\n\n",
-                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "",
+    std::printf("training       %llu games, alpha %.4g%s, l2 %g, %d thread%s\n\n",
+                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2,
                 threads, threads == 1 ? "" : "s");
+
+    const bool warming = warm && tc_warmup_seconds > 0.0;
+    if (warming) {
+        net.frozen.store(true);
+        std::printf("tc warmup      %.0fs with the weights frozen, then training\n\n", tc_warmup_seconds);
+    }
 
     Stats stats;
     std::atomic<bool> abort_flag{false};
@@ -206,6 +226,7 @@ int main(int argc, char* argv[]) {
     auto t_start = std::chrono::steady_clock::now();
     auto t_last = t_start;
     auto last_save = t_start;
+    auto last_tc_save = t_start;
 
     auto splitmix64 = [](uint64_t x) {
         x += 0x9E3779B97F4A7C15ULL;
@@ -222,10 +243,12 @@ int main(int argc, char* argv[]) {
             if (abort_flag.load(std::memory_order_relaxed)) return;
             uint64_t n = issued.fetch_add(1, std::memory_order_relaxed);
             if (n >= total_games) return;
-            if (max_seconds > 0.0 &&
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start)
-                        .count() > max_seconds)
+            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            if (max_seconds > 0.0 && el > max_seconds)
                 return;
+            if (warming && el > tc_warmup_seconds && net.frozen.exchange(false))
+                std::printf("         tc warmup done after %llu games; weights now train\n",
+                            (unsigned long long)stats.games.load());
 
             Board s = new_game();
             uint64_t score = 0;
@@ -303,8 +326,12 @@ int main(int argc, char* argv[]) {
                     std::printf("         seeded %d new stage%s from the stage below\n",
                                 promoted, promoted == 1 ? "" : "s");
                 net.save(out_path);
-                if (use_tc && tc_state && tc_state_every_save)
+                bool tc_due = tc_save_seconds > 0.0 &&
+                    std::chrono::duration<double>(now_t - last_tc_save).count() >= tc_save_seconds;
+                if (use_tc && tc_state && (tc_state_every_save || tc_due)) {
                     net.save_tc(ntuple::Network::tc_path(out_path));
+                    last_tc_save = now_t;
+                }
             }
         }
     };

@@ -166,6 +166,8 @@ struct Network {
     std::vector<float>  w;
     std::vector<TcPair> tc_acc;
     bool  tc = false;
+    std::atomic<bool> frozen{false};
+    float l2 = 0.0f;
     float tc_decay = 0.999f;
     float resume_rate = 1.0f;
     bool  trained = false;
@@ -409,21 +411,24 @@ struct Network {
         }
 
         float step = alpha * error / float(coeff_sq);
+        const float decay = alpha * l2;
+        const bool move_w = !frozen.load(std::memory_order_relaxed);
 
         for (int p = 0; p < N_PATTERNS; ++p) {
             size_t table = off + size_t(p) * TABLE_SIZE;
             for (int q = 0; q < N_SYMMETRY; ++q) {
                 size_t i = table + idx[p][q];
+                const float g = decay != 0.0f ? step - decay * w[i] : step;
                 if (tc) {
                     TcPair& acc = tc_acc[i];
                     float abs_sum = acc.abs;
                     float rate = (abs_sum > 0.0f) ? std::fabs(acc.net) / abs_sum : resume_rate;
                     if (rate > 1.0f) rate = 1.0f;
-                    w[i]    += rate * step;
-                    acc.net = tc_decay * acc.net + step;
-                    acc.abs = tc_decay * abs_sum + std::fabs(step);
-                } else {
-                    w[i] += step;
+                    if (move_w) w[i] += rate * g;
+                    acc.net = tc_decay * acc.net + g;
+                    acc.abs = tc_decay * abs_sum + std::fabs(g);
+                } else if (move_w) {
+                    w[i] += g;
                 }
             }
         }
