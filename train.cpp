@@ -110,6 +110,8 @@ int main(int argc, char* argv[]) {
     double tc_save_seconds = 0.0;
     double tc_warmup_seconds = 0.0;
     float    l2 = 0.0f;
+    bool     l2_center = false;
+    float    wclip = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -132,6 +134,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--tc-save-seconds") && i + 1 < argc) tc_save_seconds = std::atof(argv[++i]);
         else if (arg("--tc-warmup-seconds") && i + 1 < argc) tc_warmup_seconds = std::atof(argv[++i]);
         else if (arg("--l2") && i + 1 < argc) l2 = float(std::atof(argv[++i]));
+        else if (arg("--l2-center")) l2_center = true;
+        else if (arg("--wclip") && i + 1 < argc) wclip = float(std::atof(argv[++i]));
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -155,7 +159,10 @@ int main(int argc, char* argv[]) {
                 "  --tc-save-seconds F  write the sidecar with a checkpoint at most every F seconds\n"
                 "  --tc-warmup-seconds F  on a resume without a sidecar, play F seconds with the\n"
                 "                   weights frozen so the accumulators fill first\n"
-                "  --l2 F           pull each updated weight toward 0 by alpha*F*w (default 0)\n", argv[0]);
+                "  --l2 F           pull each updated weight toward 0 by alpha*F*w (default 0)\n"
+                "  --l2-center      pull toward the mean of the board's active weights instead,\n"
+                "                   so the board's value is unchanged by the pull\n"
+                "  --wclip F        keep every trained weight within [-F, F] (TC only)\n", argv[0]);
             return 0;
         }
     }
@@ -170,6 +177,8 @@ int main(int argc, char* argv[]) {
     static ntuple::Network net;
     net.tc_decay = tc_decay;
     net.l2 = l2;
+    net.l2_center = l2_center;
+    net.wclip = wclip;
     if (use_tc) net.enable_tc();
     bool warm = false;
     if (!resume_path.empty()) {
@@ -208,8 +217,8 @@ int main(int argc, char* argv[]) {
     std::printf("memory         %.0f MB weights", weights_mb);
     if (use_tc) std::printf(" + %.0f MB temporal-coherence accumulators", 2 * weights_mb);
     std::printf("\n");
-    std::printf("training       %llu games, alpha %.4g%s, l2 %g, %d thread%s\n\n",
-                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2,
+    std::printf("training       %llu games, alpha %.4g%s, l2 %g%s, clip %g, %d thread%s\n\n",
+                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip,
                 threads, threads == 1 ? "" : "s");
 
     const bool warming = warm && tc_warmup_seconds > 0.0;

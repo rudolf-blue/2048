@@ -168,6 +168,8 @@ struct Network {
     bool  tc = false;
     std::atomic<bool> frozen{false};
     float l2 = 0.0f;
+    bool  l2_center = false;
+    float wclip = 0.0f;
     float tc_decay = 0.999f;
     float resume_rate = 1.0f;
     bool  trained = false;
@@ -413,18 +415,29 @@ struct Network {
         float step = alpha * error / float(coeff_sq);
         const float decay = alpha * l2;
         const bool move_w = !frozen.load(std::memory_order_relaxed);
+        float pull_to = 0.0f;
+        if (decay != 0.0f && l2_center) {
+            float sum = 0.0f;
+            for (int p = 0; p < N_PATTERNS; ++p)
+                for (int q = 0; q < N_SYMMETRY; ++q)
+                    sum += w[off + size_t(p) * TABLE_SIZE + idx[p][q]];
+            pull_to = sum / float(N_FEATURES);
+        }
 
         for (int p = 0; p < N_PATTERNS; ++p) {
             size_t table = off + size_t(p) * TABLE_SIZE;
             for (int q = 0; q < N_SYMMETRY; ++q) {
                 size_t i = table + idx[p][q];
-                const float g = decay != 0.0f ? step - decay * w[i] : step;
+                const float g = decay != 0.0f ? step - decay * (w[i] - pull_to) : step;
                 if (tc) {
                     TcPair& acc = tc_acc[i];
                     float abs_sum = acc.abs;
                     float rate = (abs_sum > 0.0f) ? std::fabs(acc.net) / abs_sum : resume_rate;
                     if (rate > 1.0f) rate = 1.0f;
-                    if (move_w) w[i] += rate * g;
+                    if (move_w) {
+                        w[i] += rate * g;
+                        if (wclip > 0.0f) w[i] = std::clamp(w[i], -wclip, wclip);
+                    }
                     acc.net = tc_decay * acc.net + g;
                     acc.abs = tc_decay * abs_sum + std::fabs(g);
                 } else if (move_w) {
