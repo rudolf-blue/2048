@@ -112,6 +112,7 @@ int main(int argc, char* argv[]) {
     float    l2 = 0.0f;
     bool     l2_center = false;
     float    wclip = 0.0f;
+    bool     sround = false;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -136,6 +137,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--l2") && i + 1 < argc) l2 = float(std::atof(argv[++i]));
         else if (arg("--l2-center")) l2_center = true;
         else if (arg("--wclip") && i + 1 < argc) wclip = float(std::atof(argv[++i]));
+        else if (arg("--sround")) sround = true;
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -162,7 +164,8 @@ int main(int argc, char* argv[]) {
                 "  --l2 F           pull each updated weight toward 0 by alpha*F*w (default 0)\n"
                 "  --l2-center      pull toward the mean of the board's active weights instead,\n"
                 "                   so the board's value is unchanged by the pull\n"
-                "  --wclip F        keep every trained weight within [-F, F] (TC only)\n", argv[0]);
+                "  --wclip F        keep every trained weight within [-F, F] (TC only)\n"
+                "  --sround         round weight updates stochastically, so small steps survive\n", argv[0]);
             return 0;
         }
     }
@@ -179,6 +182,7 @@ int main(int argc, char* argv[]) {
     net.l2 = l2;
     net.l2_center = l2_center;
     net.wclip = wclip;
+    net.sround = sround;
     if (use_tc) net.enable_tc();
     bool warm = false;
     if (!resume_path.empty()) {
@@ -217,8 +221,8 @@ int main(int argc, char* argv[]) {
     std::printf("memory         %.0f MB weights", weights_mb);
     if (use_tc) std::printf(" + %.0f MB temporal-coherence accumulators", 2 * weights_mb);
     std::printf("\n");
-    std::printf("training       %llu games, alpha %.4g%s, l2 %g%s, clip %g, %d thread%s\n\n",
-                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip,
+    std::printf("training       %llu games, alpha %.4g%s, l2 %g%s, clip %g%s, %d thread%s\n\n",
+                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip, sround ? ", sround" : "",
                 threads, threads == 1 ? "" : "s");
 
     const bool warming = warm && tc_warmup_seconds > 0.0;

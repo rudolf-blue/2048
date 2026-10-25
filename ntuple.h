@@ -170,6 +170,7 @@ struct Network {
     float l2 = 0.0f;
     bool  l2_center = false;
     float wclip = 0.0f;
+    bool  sround = false;
     float tc_decay = 0.999f;
     float resume_rate = 1.0f;
     bool  trained = false;
@@ -397,6 +398,17 @@ struct Network {
         update_raw(b, st, error, alpha);
     }
 
+    static float add_sr(float w, float d) {
+        static std::atomic<uint64_t> seeds{1};
+        thread_local uint64_t s = 0x9e3779b97f4a7c15ull * seeds.fetch_add(1);
+        float nw = w + d, r = d - (nw - w);
+        if (r == 0.0f) return nw;
+        float nb = std::nextafter(nw, r > 0.0f ? INFINITY : -INFINITY);
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        float u = float(s >> 40) * (1.0f / 16777216.0f);
+        return u * (nb - nw) * (r > 0.0f ? 1.0f : -1.0f) < std::fabs(r) ? nb : nw;
+    }
+
     inline void update_raw(Board b, int st, float error, float alpha) {
         size_t off = size_t(st) * STAGE_SIZE;
 
@@ -435,13 +447,13 @@ struct Network {
                     float rate = (abs_sum > 0.0f) ? std::fabs(acc.net) / abs_sum : resume_rate;
                     if (rate > 1.0f) rate = 1.0f;
                     if (move_w) {
-                        w[i] += rate * g;
+                        w[i] = sround ? add_sr(w[i], rate * g) : w[i] + rate * g;
                         if (wclip > 0.0f) w[i] = std::clamp(w[i], -wclip, wclip);
                     }
                     acc.net = tc_decay * acc.net + g;
                     acc.abs = tc_decay * abs_sum + std::fabs(g);
                 } else if (move_w) {
-                    w[i] += g;
+                    w[i] = sround ? add_sr(w[i], g) : w[i] + g;
                 }
             }
         }
