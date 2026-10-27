@@ -113,6 +113,8 @@ int main(int argc, char* argv[]) {
     bool     l2_center = false;
     float    wclip = 0.0f;
     bool     sround = false;
+    float    restart_p = 0.0f;
+    int      restart_stage = 4;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -138,6 +140,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--l2-center")) l2_center = true;
         else if (arg("--wclip") && i + 1 < argc) wclip = float(std::atof(argv[++i]));
         else if (arg("--sround")) sround = true;
+        else if (arg("--restart") && i + 1 < argc) restart_p = float(std::atof(argv[++i]));
+        else if (arg("--restart-stage") && i + 1 < argc) restart_stage = std::atoi(argv[++i]);
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -165,7 +169,10 @@ int main(int argc, char* argv[]) {
                 "  --l2-center      pull toward the mean of the board's active weights instead,\n"
                 "                   so the board's value is unchanged by the pull\n"
                 "  --wclip F        keep every trained weight within [-F, F] (TC only)\n"
-                "  --sround         round weight updates stochastically, so small steps survive\n", argv[0]);
+                "  --sround         round weight updates stochastically, so small steps survive\n"
+                "  --restart P      start a share P of games from a board this worker saw at\n"
+                "                   --restart-stage K or later (default 4); only fresh games\n"
+                "                   go into the reported mean\n", argv[0]);
             return 0;
         }
     }
@@ -221,8 +228,8 @@ int main(int argc, char* argv[]) {
     std::printf("memory         %.0f MB weights", weights_mb);
     if (use_tc) std::printf(" + %.0f MB temporal-coherence accumulators", 2 * weights_mb);
     std::printf("\n");
-    std::printf("training       %llu games, alpha %.4g%s, l2 %g%s, clip %g%s, %d thread%s\n\n",
-                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip, sround ? ", sround" : "",
+    std::printf("training       %llu games, alpha %.4g%s, l2 %g%s, clip %g%s, restart %g, %d thread%s\n\n",
+                (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip, sround ? ", sround" : "", restart_p,
                 threads, threads == 1 ? "" : "s");
 
     const bool warming = warm && tc_warmup_seconds > 0.0;
@@ -252,6 +259,9 @@ int main(int argc, char* argv[]) {
 
     auto worker = [&](int id) {
         seed_rng(splitmix64(base_seed + 0x9E3779B97F4A7C15ULL * uint64_t(id + 1)));
+        std::vector<Board> pool;
+        uint64_t pr = splitmix64(base_seed ^ (0xA24BAED4963EE407ULL * uint64_t(id + 1)));
+        auto prand = [&pr]() { pr ^= pr << 13; pr ^= pr >> 7; pr ^= pr << 17; return pr; };
         for (;;) {
             if (abort_flag.load(std::memory_order_relaxed)) return;
             uint64_t n = issued.fetch_add(1, std::memory_order_relaxed);
@@ -263,7 +273,8 @@ int main(int argc, char* argv[]) {
                 std::printf("         tc warmup done after %llu games; weights now train\n",
                             (unsigned long long)stats.games.load());
 
-            Board s = new_game();
+            const bool restarted = !pool.empty() && double(prand() >> 11) * 0x1p-53 < restart_p;
+            Board s = restarted ? pool[prand() % pool.size()] : new_game();
             uint64_t score = 0;
             int moves = 0;
 
@@ -285,8 +296,12 @@ int main(int argc, char* argv[]) {
                 net.update_toward(cur.after, target, alpha);
 
                 if (nxt.dir < 0) {
-                    stats.record(score, moves, max_exp(next_state));
+                    if (!restarted) stats.record(score, moves, max_exp(next_state));
                     break;
+                }
+                if (restart_p > 0.0f && (prand() & 63) == 0 && ntuple::stage_of(next_state) >= restart_stage) {
+                    if (pool.size() < 4096) pool.push_back(next_state);
+                    else pool[prand() % pool.size()] = next_state;
                 }
                 cur = nxt;
             }
