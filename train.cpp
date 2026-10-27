@@ -115,6 +115,8 @@ int main(int argc, char* argv[]) {
     bool     sround = false;
     float    restart_p = 0.0f;
     int      restart_stage = 4;
+    float    lambda = 0.0f;
+    int      lambda_len = 10;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -142,6 +144,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--sround")) sround = true;
         else if (arg("--restart") && i + 1 < argc) restart_p = float(std::atof(argv[++i]));
         else if (arg("--restart-stage") && i + 1 < argc) restart_stage = std::atoi(argv[++i]);
+        else if (arg("--lambda") && i + 1 < argc) lambda = float(std::atof(argv[++i]));
+        else if (arg("--lambda-len") && i + 1 < argc) lambda_len = std::max(1, std::atoi(argv[++i]));
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -172,7 +176,9 @@ int main(int argc, char* argv[]) {
                 "  --sround         round weight updates stochastically, so small steps survive\n"
                 "  --restart P      start a share P of games from a board this worker saw at\n"
                 "                   --restart-stage K or later (default 4); only fresh games\n"
-                "                   go into the reported mean\n", argv[0]);
+                "                   go into the reported mean\n"
+                "  --lambda L       TD(L) targets over the last --lambda-len N afterstates\n"
+                "                   (default 10), updated N moves late\n", argv[0]);
             return 0;
         }
     }
@@ -262,6 +268,15 @@ int main(int argc, char* argv[]) {
         std::vector<Board> pool;
         uint64_t pr = splitmix64(base_seed ^ (0xA24BAED4963EE407ULL * uint64_t(id + 1)));
         auto prand = [&pr]() { pr ^= pr << 13; pr ^= pr >> 7; pr ^= pr << 17; return pr; };
+        struct Step { Board after; float r, v; };
+        std::vector<Step> trace;
+        auto lambda_update = [&]() {
+            float g = trace.back().r + trace.back().v;
+            for (size_t k = trace.size() - 1; k-- > 0;)
+                g = trace[k].r + (1.0f - lambda) * trace[k].v + lambda * g;
+            net.update_toward(trace.front().after, g, alpha);
+            trace.erase(trace.begin());
+        };
         for (;;) {
             if (abort_flag.load(std::memory_order_relaxed)) return;
             uint64_t n = issued.fetch_add(1, std::memory_order_relaxed);
@@ -293,7 +308,14 @@ int main(int argc, char* argv[]) {
 
                 BestMove nxt = greedy(net, next_state);
                 float target = (nxt.dir < 0) ? -terminal_penalty : nxt.value;
-                net.update_toward(cur.after, target, alpha);
+                if (lambda == 0.0f) {
+                    net.update_toward(cur.after, target, alpha);
+                } else {
+                    float r = nxt.dir < 0 ? 0.0f : float(nxt.reward);
+                    trace.push_back({cur.after, r, target - r});
+                    if (nxt.dir < 0) while (!trace.empty()) lambda_update();
+                    else if (int(trace.size()) >= lambda_len) lambda_update();
+                }
 
                 if (nxt.dir < 0) {
                     if (!restarted) stats.record(score, moves, max_exp(next_state));
