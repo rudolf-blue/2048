@@ -115,6 +115,7 @@ int main(int argc, char* argv[]) {
     bool     sround = false;
     float    restart_p = 0.0f;
     int      restart_stage = 4;
+    std::string restart_file;
     float    lambda = 0.0f;
     int      lambda_len = 10;
 
@@ -144,6 +145,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--sround")) sround = true;
         else if (arg("--restart") && i + 1 < argc) restart_p = float(std::atof(argv[++i]));
         else if (arg("--restart-stage") && i + 1 < argc) restart_stage = std::atoi(argv[++i]);
+        else if (arg("--restart-file") && i + 1 < argc) restart_file = argv[++i];
         else if (arg("--lambda") && i + 1 < argc) lambda = float(std::atof(argv[++i]));
         else if (arg("--lambda-len") && i + 1 < argc) lambda_len = std::max(1, std::atoi(argv[++i]));
         else if (arg("--help") || arg("-h")) {
@@ -177,6 +179,7 @@ int main(int argc, char* argv[]) {
                 "  --restart P      start a share P of games from a board this worker saw at\n"
                 "                   --restart-stage K or later (default 4); only fresh games\n"
                 "                   go into the reported mean\n"
+                "  --restart-file F draw restarts from boards in F (solver --dump) instead\n"
                 "  --lambda L       TD(L) targets over the last --lambda-len N afterstates\n"
                 "                   (default 10), updated N moves late\n", argv[0]);
             return 0;
@@ -263,6 +266,15 @@ int main(int argc, char* argv[]) {
     };
     uint64_t base_seed = have_seed ? cli_seed : uint64_t(std::random_device{}());
 
+    std::vector<Board> file_pool;
+    if (!restart_file.empty()) {
+        std::FILE* f = std::fopen(restart_file.c_str(), "rb");
+        Board b;
+        while (f && std::fread(&b, sizeof(b), 1, f) == 1) file_pool.push_back(b);
+        if (f) std::fclose(f);
+        if (file_pool.empty()) { std::fprintf(stderr, "train: no boards in %s\n", restart_file.c_str()); return 1; }
+        std::printf("restart pool   %zu boards from %s\n", file_pool.size(), restart_file.c_str());
+    }
     auto worker = [&](int id) {
         seed_rng(splitmix64(base_seed + 0x9E3779B97F4A7C15ULL * uint64_t(id + 1)));
         std::vector<Board> pool;
@@ -288,8 +300,9 @@ int main(int argc, char* argv[]) {
                 std::printf("         tc warmup done after %llu games; weights now train\n",
                             (unsigned long long)stats.games.load());
 
-            const bool restarted = !pool.empty() && double(prand() >> 11) * 0x1p-53 < restart_p;
-            Board s = restarted ? pool[prand() % pool.size()] : new_game();
+            const std::vector<Board>& from = file_pool.empty() ? pool : file_pool;
+            const bool restarted = !from.empty() && double(prand() >> 11) * 0x1p-53 < restart_p;
+            Board s = restarted ? from[prand() % from.size()] : new_game();
             uint64_t score = 0;
             int moves = 0;
 
@@ -321,7 +334,7 @@ int main(int argc, char* argv[]) {
                     if (!restarted) stats.record(score, moves, max_exp(next_state));
                     break;
                 }
-                if (restart_p > 0.0f && (prand() & 63) == 0 && ntuple::stage_of(next_state) >= restart_stage) {
+                if (restart_p > 0.0f && file_pool.empty() && (prand() & 63) == 0 && ntuple::stage_of(next_state) >= restart_stage) {
                     if (pool.size() < 4096) pool.push_back(next_state);
                     else pool[prand() % pool.size()] = next_state;
                 }

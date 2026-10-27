@@ -27,6 +27,8 @@ struct Options {
     bool  tt_keep    = false;
     bool  tt_max     = false;
     bool  tt_stats   = false;
+    int   dump_every = 50;
+    int   dump_min_exp = 14;
     float cutoff     = 3e-3f;
     bool  headless   = false;
     bool  quiet      = false;
@@ -57,6 +59,9 @@ struct GameResult {
     uint64_t tt_collisions = 0;
 };
 
+static std::FILE* g_dump = nullptr;
+static std::mutex g_dump_mu;
+
 template <class Eval>
 static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
     Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
@@ -81,6 +86,10 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
             std::printf("S %llx %llu\n", (unsigned long long)m.board, (unsigned long long)res.score);
 
         b = spawn_tile(m.board);
+        if (g_dump && res.moves % o.dump_every == 0 && max_exp(b) >= o.dump_min_exp && !game_over(b)) {
+            std::lock_guard<std::mutex> lk(g_dump_mu);
+            std::fwrite(&b, sizeof(b), 1, g_dump);
+        }
 
         if (watch) {
             double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -331,6 +340,9 @@ int main(int argc, char* argv[]) {
         else if (arg("--probe"))     { o.probe = true; o.quiet = true; }
         else if (arg("--bestmove"))  { o.bestmove = true; o.quiet = true; }
         else if (arg("--greedy"))    o.greedy = true;
+        else if (arg("--dump")      && i + 1 < argc) { g_dump = std::fopen(argv[++i], "ab"); if (!g_dump) { std::perror("--dump"); return 1; } }
+        else if (arg("--dump-every") && i + 1 < argc) o.dump_every = std::max(1, std::atoi(argv[++i]));
+        else if (arg("--dump-min-exp") && i + 1 < argc) o.dump_min_exp = std::atoi(argv[++i]);
         else if (arg("--max-seconds") && i + 1 < argc) o.max_seconds = std::atof(argv[++i]);
         else if (arg("--quiet"))     o.quiet = true;
         else if (arg("--bench"))     o.bench = true;
@@ -357,6 +369,8 @@ int main(int argc, char* argv[]) {
                 "  --probe          read hex boards on stdin, print evaluator values\n"
                 "  --bestmove       read hex boards on stdin, print the chosen move\n"
                 "  --greedy         no search: rank moves by the evaluator alone (1 ply)\n"
+                "  --dump F         append a board every --dump-every N moves (50) once the\n"
+                "                   largest tile is 2^--dump-min-exp E (14) to F, raw\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);
             return 0;
         }
