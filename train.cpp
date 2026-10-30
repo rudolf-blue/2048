@@ -33,6 +33,16 @@ static BestMove greedy(const ntuple::Network& net, Board b) {
     return best;
 }
 
+static BestMove random_move(Board b, uint64_t r) {
+    BestMove ms[4];
+    int n = 0;
+    for (int dir = 0; dir < 4; ++dir) {
+        MoveOut m = apply_move(dir, b);
+        if (m.moved) ms[n++] = {dir, m.reward, m.board, 0.0f};
+    }
+    return n ? ms[r % n] : BestMove{};
+}
+
 struct Stats {
     std::atomic<uint64_t> games{0};
     std::atomic<uint64_t> score_sum{0};
@@ -118,6 +128,9 @@ int main(int argc, char* argv[]) {
     std::string restart_file;
     float    lambda = 0.0f;
     int      lambda_len = 10;
+    float    eps = 0.0f;
+    float    alpha_final = -1.0f;
+    double   anneal_hours = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -148,6 +161,9 @@ int main(int argc, char* argv[]) {
         else if (arg("--restart-file") && i + 1 < argc) restart_file = argv[++i];
         else if (arg("--lambda") && i + 1 < argc) lambda = float(std::atof(argv[++i]));
         else if (arg("--lambda-len") && i + 1 < argc) lambda_len = std::max(1, std::atoi(argv[++i]));
+        else if (arg("--eps") && i + 1 < argc) eps = float(std::atof(argv[++i]));
+        else if (arg("--alpha-final") && i + 1 < argc) alpha_final = float(std::atof(argv[++i]));
+        else if (arg("--anneal-hours") && i + 1 < argc) anneal_hours = std::atof(argv[++i]);
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -181,7 +197,9 @@ int main(int argc, char* argv[]) {
                 "                   go into the reported mean\n"
                 "  --restart-file F draw restarts from boards in F (solver --dump) instead\n"
                 "  --lambda L       TD(L) targets over the last --lambda-len N afterstates\n"
-                "                   (default 10), updated N moves late\n", argv[0]);
+                "                   (default 10), updated N moves late\n"
+                "  --eps P          play a random move with probability P (target stays greedy)\n"
+                "  --alpha-final F  anneal alpha linearly to F over --anneal-hours H\n", argv[0]);
             return 0;
         }
     }
@@ -240,6 +258,9 @@ int main(int argc, char* argv[]) {
     std::printf("training       %llu games, alpha %.4g%s, l2 %g%s, clip %g%s, restart %g, %d thread%s\n\n",
                 (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip, sround ? ", sround" : "", restart_p,
                 threads, threads == 1 ? "" : "s");
+    if (eps > 0.0f) std::printf("explore        eps %g\n", eps);
+    if (alpha_final >= 0.0f && anneal_hours > 0.0)
+        std::printf("anneal         alpha %.4g -> %.4g over %gh\n", alpha, alpha_final, anneal_hours);
 
     const bool warming = warm && tc_warmup_seconds > 0.0;
     if (warming) {
@@ -282,11 +303,12 @@ int main(int argc, char* argv[]) {
         auto prand = [&pr]() { pr ^= pr << 13; pr ^= pr >> 7; pr ^= pr << 17; return pr; };
         struct Step { Board after; float r, v; };
         std::vector<Step> trace;
+        float a = alpha;
         auto lambda_update = [&]() {
             float g = trace.back().r + trace.back().v;
             for (size_t k = trace.size() - 1; k-- > 0;)
                 g = trace[k].r + (1.0f - lambda) * trace[k].v + lambda * g;
-            net.update_toward(trace.front().after, g, alpha);
+            net.update_toward(trace.front().after, g, a);
             trace.erase(trace.begin());
         };
         for (;;) {
@@ -296,6 +318,8 @@ int main(int argc, char* argv[]) {
             double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             if (max_seconds > 0.0 && el > max_seconds)
                 return;
+            if (alpha_final >= 0.0f && anneal_hours > 0.0)
+                a = alpha + (alpha_final - alpha) * float(std::min(1.0, el / (anneal_hours * 3600.0)));
             if (warming && el > tc_warmup_seconds && net.frozen.exchange(false))
                 std::printf("         tc warmup done after %llu games; weights now train\n",
                             (unsigned long long)stats.games.load());
@@ -322,7 +346,7 @@ int main(int argc, char* argv[]) {
                 BestMove nxt = greedy(net, next_state);
                 float target = (nxt.dir < 0) ? -terminal_penalty : nxt.value;
                 if (lambda == 0.0f) {
-                    net.update_toward(cur.after, target, alpha);
+                    net.update_toward(cur.after, target, a);
                 } else {
                     float r = nxt.dir < 0 ? 0.0f : float(nxt.reward);
                     trace.push_back({cur.after, r, target - r});
@@ -338,7 +362,7 @@ int main(int argc, char* argv[]) {
                     if (pool.size() < 4096) pool.push_back(next_state);
                     else pool[prand() % pool.size()] = next_state;
                 }
-                cur = nxt;
+                cur = (eps > 0.0f && double(prand() >> 11) * 0x1p-53 < eps) ? random_move(next_state, prand()) : nxt;
             }
 
             uint64_t done = stats.games.load(std::memory_order_relaxed);
