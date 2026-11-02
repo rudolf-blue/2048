@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -33,6 +34,7 @@ struct Options {
     int   dump_min_exp = 14;
     int   search_threads = 1;
     double move_ms = 0.0;
+    float leaf_floor = -1e30f;
     int   downgrade = 0;
     float cutoff     = 3e-3f;
     bool  headless   = false;
@@ -56,6 +58,7 @@ static int pick_depth(const Options& o, Board b) {
 struct GameResult {
     uint64_t score = 0;
     int      max_exponent = 0;
+    uint64_t board_sum = 0;
     int      moves = 0;
     uint64_t leaves = 0;
     double   seconds = 0.0;
@@ -124,11 +127,13 @@ template <class Eval>
 static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
     Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
+    search.leaf_floor = o.leaf_floor;
     const bool split = o.search_threads > 1 || o.move_ms > 0;
     std::vector<std::unique_ptr<Search<Eval>>> ss;
     for (int k = 0; split && k < o.search_threads; ++k) {
         ss.push_back(std::make_unique<Search<Eval>>(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats));
         ss.back()->cutoff = o.cutoff;
+        ss.back()->leaf_floor = o.leaf_floor;
     }
 
     Board b = new_game();
@@ -203,6 +208,7 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
 
     res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     res.max_exponent = max_exp(b);
+    for (int i = 0; i < 16; ++i) if (tile_at(b, i)) res.board_sum += uint64_t(1) << tile_at(b, i);
     res.leaves = search.leaves;
     for (auto& x : ss) res.leaves += x->leaves;
     res.tt_probes = search.tt_probes;
@@ -222,9 +228,11 @@ static void run_bestmove(const Eval& eval, const Options& o) {
     search.cutoff = o.cutoff;
     char line[64];
     while (std::fgets(line, sizeof(line), stdin)) {
-        char* end = nullptr;
-        Board b = std::strtoull(line, &end, 16);
-        if (end == line) continue;
+        Board b = 0;
+        int digits = 0;
+        for (char* p = line; std::isxdigit(static_cast<unsigned char>(*p)); ++p, ++digits)
+            b = (b << 4) | Board(std::isdigit(static_cast<unsigned char>(*p)) ? *p - '0' : (*p | 32) - 'a' + 10);
+        if (!digits) continue;
         search.depth = pick_depth(o, b);
         int dir = search.best_move(b);
         std::printf("%c\n", dir < 0 ? '-' : DIR_CHAR[dir]);
@@ -236,9 +244,11 @@ template <class Eval>
 static void run_probe(const Eval& eval) {
     char line[64];
     while (std::fgets(line, sizeof(line), stdin)) {
-        char* end = nullptr;
-        Board b = std::strtoull(line, &end, 16);
-        if (end == line) continue;
+        Board b = 0;
+        int digits = 0;
+        for (char* p = line; std::isxdigit(static_cast<unsigned char>(*p)); ++p, ++digits)
+            b = (b << 4) | Board(std::isdigit(static_cast<unsigned char>(*p)) ? *p - '0' : (*p | 32) - 'a' + 10);
+        if (!digits) continue;
         std::printf("%.6f\n", eval.value(b));
     }
     std::fflush(stdout);
@@ -293,8 +303,8 @@ static void run_workers(const Eval& eval, const Options& o) {
                 break;
             GameResult r = play_game(eval, o, false);
             std::lock_guard<std::mutex> lk(out);
-            std::printf("%llu\t%d\t%d\t%.2f\n", (unsigned long long)r.score,
-                        r.max_exponent, r.moves, r.seconds);
+            std::printf("%llu\t%d\t%d\t%.2f\t%llu\n", (unsigned long long)r.score,
+                        r.max_exponent, r.moves, r.seconds, (unsigned long long)r.board_sum);
             std::fflush(stdout);
         }
     };
@@ -335,8 +345,8 @@ static void run_games(const Eval& eval, const Options& o, const char* eval_name)
         total_secs   += r.seconds;
         if (r.max_exponent < 17) ++hist[r.max_exponent];
         if (o.tsv) {
-            std::printf("%llu\t%d\t%d\t%.2f\n", (unsigned long long)r.score,
-                        r.max_exponent, r.moves, r.seconds);
+            std::printf("%llu\t%d\t%d\t%.2f\t%llu\n", (unsigned long long)r.score,
+                        r.max_exponent, r.moves, r.seconds, (unsigned long long)r.board_sum);
             std::fflush(stdout);
         } else if (!o.quiet && !o.headless) {
             std::fprintf(stderr, "game %d/%d  score %llu  best %d\n",
@@ -435,6 +445,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--dump-min-exp") && i + 1 < argc) o.dump_min_exp = std::atoi(argv[++i]);
         else if (arg("--search-threads") && i + 1 < argc) o.search_threads = std::max(1, std::atoi(argv[++i]));
         else if (arg("--move-ms") && i + 1 < argc) o.move_ms = std::atof(argv[++i]);
+        else if (arg("--leaf-floor") && i + 1 < argc) o.leaf_floor = float(std::atof(argv[++i]));
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
         else if (arg("--max-seconds") && i + 1 < argc) o.max_seconds = std::atof(argv[++i]);
         else if (arg("--quiet"))     o.quiet = true;
@@ -466,6 +477,7 @@ int main(int argc, char* argv[]) {
                 "                   largest tile is 2^--dump-min-exp E (14) to F, raw\n"
                 "  --search-threads N  split each move's search over N threads\n"
                 "  --move-ms T      deepen from depth 2 while the next depth fits in T ms\n"
+                "  --leaf-floor F   clamp evaluator leaves to at least F\n"
                 "  --downgrade E    once the largest tile is 2^E, search a root with every tile\n"
                 "                   above the largest missing one halved (Guei; 15 = 32768)\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);

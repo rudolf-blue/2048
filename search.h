@@ -104,6 +104,7 @@ public:
     }
 
     int   depth      = 3;
+    float leaf_floor = -1e30f;
     float cutoff     = 3e-3f;
     uint64_t leaves  = 0;
     uint64_t visits  = 0;
@@ -138,6 +139,8 @@ public:
     }
 
 private:
+    float leaf(Board b) const { return std::max(leaf_floor, ev_.value(b)); }
+
     struct Entry {
         Board    board  = ~Board(0);
         float    value  = 0.0f;
@@ -189,7 +192,7 @@ private:
     float expect(Board b, int depth, float cprob) {
         if (depth <= 0 || cprob < cutoff) {
             ++leaves;
-            return ev_.value(b);
+            return leaf(b);
         }
 
         if (count_stats_) ++tt_probes;
@@ -234,7 +237,7 @@ private:
         int empties = board_popcount(em);
         if (empties == 0) {
             ++leaves;
-            return ev_.value(b);
+            return leaf(b);
         }
 
         float share = cprob / float(empties);
