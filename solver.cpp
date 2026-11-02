@@ -32,6 +32,7 @@ struct Options {
     bool  tt_stats   = false;
     int   dump_every = 50;
     int   dump_min_exp = 14;
+    uint64_t dump_sum = 0;
     int   search_threads = 1;
     double move_ms = 0.0;
     float leaf_floor = -1e30f;
@@ -69,6 +70,8 @@ struct GameResult {
 
 static std::FILE* g_dump = nullptr;
 static std::mutex g_dump_mu;
+static std::vector<Board> g_starts;
+static long g_start_off = 0;
 
 template <class Eval>
 static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, int depth) {
@@ -112,7 +115,7 @@ static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, i
 }
 
 template <class Eval>
-static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
+static GameResult play_game(const Eval& eval, const Options& o, bool watch, long start = -1) {
     Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
     search.leaf_floor = o.leaf_floor;
@@ -124,8 +127,9 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
         ss.back()->leaf_floor = o.leaf_floor;
     }
 
-    Board b = new_game();
+    Board b = start >= 0 ? g_starts[size_t(start) % g_starts.size()] : new_game();
     GameResult res;
+    bool dumped = false;
     auto t0 = std::chrono::steady_clock::now();
 
     for (;;) {
@@ -168,7 +172,15 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
             std::printf("S %llx %llu\n", (unsigned long long)m.board, (unsigned long long)res.score);
 
         b = spawn_tile(m.board);
-        if (g_dump && res.moves % o.dump_every == 0 && max_exp(b) >= o.dump_min_exp && !game_over(b)) {
+        if (g_dump && o.dump_sum) {
+            uint64_t t = 0;
+            for (int i = 0; !dumped && i < 16; ++i) if (tile_at(b, i)) t += uint64_t(1) << tile_at(b, i);
+            if (!dumped && t >= o.dump_sum && !game_over(b)) {
+                std::lock_guard<std::mutex> lk(g_dump_mu);
+                std::fwrite(&b, sizeof(b), 1, g_dump);
+                dumped = true;
+            }
+        } else if (g_dump && res.moves % o.dump_every == 0 && max_exp(b) >= o.dump_min_exp && !game_over(b)) {
             std::lock_guard<std::mutex> lk(g_dump_mu);
             std::fwrite(&b, sizeof(b), 1, g_dump);
         }
@@ -289,10 +301,11 @@ static void run_workers(const Eval& eval, const Options& o) {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
                     > o.max_seconds)
                 break;
-            GameResult r = play_game(eval, o, false);
+            long k = g_starts.empty() ? -1 : g_start_off + long(w - 1) * o.games + g;
+            GameResult r = play_game(eval, o, false, k);
             std::lock_guard<std::mutex> lk(out);
-            std::printf("%llu\t%d\t%d\t%.2f\t%llu\n", (unsigned long long)r.score,
-                        r.max_exponent, r.moves, r.seconds, (unsigned long long)r.board_sum);
+            std::printf("%llu\t%d\t%d\t%.2f\t%llu\t%ld\n", (unsigned long long)r.score,
+                        r.max_exponent, r.moves, r.seconds, (unsigned long long)r.board_sum, k);
             std::fflush(stdout);
         }
     };
@@ -303,7 +316,7 @@ static void run_workers(const Eval& eval, const Options& o) {
 
 template <class Eval>
 static void run_games(const Eval& eval, const Options& o, const char* eval_name) {
-    if (o.workers > 1) { run_workers(eval, o); return; }
+    if (o.workers > 1 || !g_starts.empty()) { run_workers(eval, o); return; }
     if (o.games == 1 && !o.headless && !o.quiet) {
         ui::hide_cursor();
         ui::clear_screen();
@@ -430,11 +443,20 @@ int main(int argc, char* argv[]) {
         else if (arg("--greedy"))    o.greedy = true;
         else if (arg("--dump")      && i + 1 < argc) { g_dump = std::fopen(argv[++i], "ab"); if (!g_dump) { std::perror("--dump"); return 1; } }
         else if (arg("--dump-every") && i + 1 < argc) o.dump_every = std::max(1, std::atoi(argv[++i]));
+        else if (arg("--dump-sum") && i + 1 < argc) o.dump_sum = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--dump-min-exp") && i + 1 < argc) o.dump_min_exp = std::atoi(argv[++i]);
         else if (arg("--search-threads") && i + 1 < argc) o.search_threads = std::max(1, std::atoi(argv[++i]));
         else if (arg("--move-ms") && i + 1 < argc) o.move_ms = std::atof(argv[++i]);
         else if (arg("--leaf-floor") && i + 1 < argc) o.leaf_floor = float(std::atof(argv[++i]));
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
+        else if (arg("--start-file") && i + 1 < argc) {
+            std::FILE* f = std::fopen(argv[++i], "rb");
+            if (!f) { std::perror("--start-file"); return 1; }
+            for (Board x; std::fread(&x, sizeof(x), 1, f) == 1;) g_starts.push_back(x);
+            std::fclose(f);
+            if (g_starts.empty()) { std::fprintf(stderr, "--start-file: no boards\n"); return 1; }
+        }
+        else if (arg("--start-offset") && i + 1 < argc) g_start_off = std::atol(argv[++i]);
         else if (arg("--max-seconds") && i + 1 < argc) o.max_seconds = std::atof(argv[++i]);
         else if (arg("--quiet"))     o.quiet = true;
         else if (arg("--bench"))     o.bench = true;
@@ -466,6 +488,9 @@ int main(int argc, char* argv[]) {
                 "  --search-threads N  split each move's search over N threads\n"
                 "  --move-ms T      deepen from depth 2 while the next depth fits in T ms\n"
                 "  --leaf-floor F   clamp evaluator leaves to at least F\n"
+                "  --dump-sum S     with --dump, write only each game's first board with tiles summing to S\n"
+                "  --start-file F   start games from the raw boards in F (one 6th TSV column: the index)\n"
+                "  --start-offset K first board index for worker 1\n"
                 "  --downgrade E    once the largest tile is 2^E, search a root with every tile\n"
                 "                   above the largest missing one halved (Guei; 15 = 32768)\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);
