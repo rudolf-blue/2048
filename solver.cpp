@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -29,6 +31,8 @@ struct Options {
     bool  tt_stats   = false;
     int   dump_every = 50;
     int   dump_min_exp = 14;
+    int   search_threads = 1;
+    double move_ms = 0.0;
     int   downgrade = 0;
     float cutoff     = 3e-3f;
     bool  headless   = false;
@@ -76,9 +80,56 @@ static std::FILE* g_dump = nullptr;
 static std::mutex g_dump_mu;
 
 template <class Eval>
+static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, int depth) {
+    struct Task { int dir; Board child; float w, p; };
+    std::vector<Task> tasks;
+    float rew[4] = {0, 0, 0, 0};
+    int   n[4] = {0, 0, 0, 0};
+    for (int dir = 0; dir < 4; ++dir) {
+        MoveOut m = apply_move(dir, b);
+        if (!m.moved) continue;
+        rew[dir] = float(m.reward);
+        Board em = empty_mask(m.board);
+        n[dir] = board_popcount(em);
+        for (; em; em &= em - 1) {
+            int shift = board_ctz(em);
+            tasks.push_back({dir, m.board | (Board(1) << shift), 0.9f, 0.9f / float(n[dir])});
+            tasks.push_back({dir, m.board | (Board(2) << shift), 0.1f, 0.1f / float(n[dir])});
+        }
+    }
+    if (tasks.empty()) return -1;
+    std::vector<float> val(tasks.size());
+    std::atomic<size_t> next{0};
+    auto work = [&](Search<Eval>* s) {
+        for (size_t i; (i = next++) < tasks.size();) val[i] = s->max_value(tasks[i].child, depth - 1, tasks[i].p);
+    };
+    std::vector<std::thread> th;
+    for (size_t k = 1; k < ss.size(); ++k) th.emplace_back(work, ss[k].get());
+    work(ss[0].get());
+    for (auto& t : th) t.join();
+    float total[4] = {0, 0, 0, 0};
+    for (size_t i = 0; i < tasks.size(); ++i) total[tasks[i].dir] += tasks[i].w * val[i];
+    int best = -1;
+    float best_val = -1e30f;
+    for (int dir = 0; dir < 4; ++dir) {
+        if (!n[dir]) continue;
+        float v = total[dir] / float(n[dir]);
+        if (Eval::score_units) v += rew[dir];
+        if (v > best_val) { best_val = v; best = dir; }
+    }
+    return best;
+}
+
+template <class Eval>
 static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
     Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
+    const bool split = o.search_threads > 1 || o.move_ms > 0;
+    std::vector<std::unique_ptr<Search<Eval>>> ss;
+    for (int k = 0; split && k < o.search_threads; ++k) {
+        ss.push_back(std::make_unique<Search<Eval>>(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats));
+        ss.back()->cutoff = o.cutoff;
+    }
 
     Board b = new_game();
     GameResult res;
@@ -86,7 +137,32 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
 
     for (;;) {
         search.depth = pick_depth(o, b);
-        int dir = search.best_move(o.downgrade ? downgrade(b, o.downgrade) : b);
+        Board root = o.downgrade ? downgrade(b, o.downgrade) : b;
+        int dir;
+        if (!split) {
+            dir = search.best_move(root);
+        } else {
+            for (auto& s : ss) s->begin();
+            if (o.move_ms <= 0) {
+                dir = split_best(ss, root, search.depth);
+            } else {
+                auto t1 = std::chrono::steady_clock::now();
+                double prev = 0, budget = o.move_ms / 1000.0;
+                dir = -1;
+                for (int d = 2; d <= 20; ++d) {
+                    auto t2 = std::chrono::steady_clock::now();
+                    dir = split_best(ss, root, d);
+                    search.depth = d;
+                    if (dir < 0) break;
+                    auto t3 = std::chrono::steady_clock::now();
+                    double el = std::chrono::duration<double>(t3 - t2).count();
+                    double used = std::chrono::duration<double>(t3 - t1).count();
+                    double grow = prev > 0 ? std::max(1.5, el / prev) : 4.0;
+                    prev = el;
+                    if (used + el * grow > budget) break;
+                }
+            }
+        }
         if (dir < 0) break;
 
         MoveOut m = apply_move(dir, b);
@@ -128,6 +204,7 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
     res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     res.max_exponent = max_exp(b);
     res.leaves = search.leaves;
+    for (auto& x : ss) res.leaves += x->leaves;
     res.tt_probes = search.tt_probes;
     res.tt_hits = search.tt_hits;
     res.tt_collisions = search.tt_collisions;
@@ -356,6 +433,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--dump")      && i + 1 < argc) { g_dump = std::fopen(argv[++i], "ab"); if (!g_dump) { std::perror("--dump"); return 1; } }
         else if (arg("--dump-every") && i + 1 < argc) o.dump_every = std::max(1, std::atoi(argv[++i]));
         else if (arg("--dump-min-exp") && i + 1 < argc) o.dump_min_exp = std::atoi(argv[++i]);
+        else if (arg("--search-threads") && i + 1 < argc) o.search_threads = std::max(1, std::atoi(argv[++i]));
+        else if (arg("--move-ms") && i + 1 < argc) o.move_ms = std::atof(argv[++i]);
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
         else if (arg("--max-seconds") && i + 1 < argc) o.max_seconds = std::atof(argv[++i]);
         else if (arg("--quiet"))     o.quiet = true;
@@ -385,6 +464,8 @@ int main(int argc, char* argv[]) {
                 "  --greedy         no search: rank moves by the evaluator alone (1 ply)\n"
                 "  --dump F         append a board every --dump-every N moves (50) once the\n"
                 "                   largest tile is 2^--dump-min-exp E (14) to F, raw\n"
+                "  --search-threads N  split each move's search over N threads\n"
+                "  --move-ms T      deepen from depth 2 while the next depth fits in T ms\n"
                 "  --downgrade E    once the largest tile is 2^E, search a root with every tile\n"
                 "                   above the largest missing one halved (Guei; 15 = 32768)\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);

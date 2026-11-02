@@ -112,6 +112,9 @@ public:
     uint64_t tt_hits       = 0;
     uint64_t tt_collisions = 0;
 
+    void  begin() { new_search(); }
+    float max_value(Board b, int depth, float cprob) { return max_node(b, depth, cprob); }
+
     int best_move(Board b) {
         float out[4];
         bool  legal[4];
