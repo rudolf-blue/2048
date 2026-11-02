@@ -129,6 +129,7 @@ int main(int argc, char* argv[]) {
     float    lambda = 0.0f;
     int      lambda_len = 10;
     float    eps = 0.0f;
+    int      act_dg = 0;
     float    alpha_final = -1.0f;
     double   anneal_hours = 0.0;
 
@@ -162,6 +163,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--lambda") && i + 1 < argc) lambda = float(std::atof(argv[++i]));
         else if (arg("--lambda-len") && i + 1 < argc) lambda_len = std::max(1, std::atoi(argv[++i]));
         else if (arg("--eps") && i + 1 < argc) eps = float(std::atof(argv[++i]));
+        else if (arg("--act-downgrade") && i + 1 < argc) act_dg = std::atoi(argv[++i]);
         else if (arg("--alpha-final") && i + 1 < argc) alpha_final = float(std::atof(argv[++i]));
         else if (arg("--anneal-hours") && i + 1 < argc) anneal_hours = std::atof(argv[++i]);
         else if (arg("--help") || arg("-h")) {
@@ -199,6 +201,8 @@ int main(int argc, char* argv[]) {
                 "  --lambda L       TD(L) targets over the last --lambda-len N afterstates\n"
                 "                   (default 10), updated N moves late\n"
                 "  --eps P          play a random move with probability P (target stays greedy)\n"
+                "  --act-downgrade E  once the largest tile is 2^E, pick moves as solver --downgrade\n"
+                "                   does; the update and target stay on the real board\n"
                 "  --alpha-final F  anneal alpha linearly to F over --anneal-hours H\n", argv[0]);
             return 0;
         }
@@ -363,6 +367,13 @@ int main(int argc, char* argv[]) {
                     else pool[prand() % pool.size()] = next_state;
                 }
                 cur = (eps > 0.0f && double(prand() >> 11) * 0x1p-53 < eps) ? random_move(next_state, prand()) : nxt;
+                if (act_dg && cur.dir == nxt.dir && max_exp(next_state) >= act_dg) {
+                    BestMove g = greedy(net, downgrade(next_state, act_dg));
+                    if (g.dir >= 0 && g.dir != cur.dir) {
+                        MoveOut m = apply_move(g.dir, next_state);
+                        cur = {g.dir, m.reward, m.board, 0.0f};
+                    }
+                }
             }
 
             uint64_t done = stats.games.load(std::memory_order_relaxed);
