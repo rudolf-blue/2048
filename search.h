@@ -106,6 +106,9 @@ public:
     int   depth      = 3;
     float leaf_floor = -1e30f;
     float cutoff     = 3e-3f;
+    int   leaf_dg    = 0;
+    bool  use_dead   = false;
+    float dead_value = 0.0f;
     uint64_t leaves  = 0;
     uint64_t visits  = 0;
 
@@ -139,7 +142,10 @@ public:
     }
 
 private:
-    float leaf(Board b) const { return std::max(leaf_floor, ev_.value(b)); }
+    float leaf(Board b) const {
+        if (leaf_dg) b = downgrade(b, leaf_dg);
+        return std::max(leaf_floor, ev_.value(b));
+    }
 
     struct Entry {
         Board    board  = ~Board(0);
@@ -316,7 +322,7 @@ private:
         }
         if (best == -1e30f) {
             ++leaves;
-            best = 0.0f;
+            best = use_dead ? dead_value : 0.0f;
         }
 
         if (tt_max_) store_max_entry(bucket, b, depth, best);

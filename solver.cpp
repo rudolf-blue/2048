@@ -37,6 +37,15 @@ struct Options {
     double move_ms = 0.0;
     float leaf_floor = -1e30f;
     int   downgrade = 0;
+    int   downgrade_leaf = 0;
+    uint64_t stop_sum = 0;
+    bool  dead_set = false;
+    float dead_value = 0.0f;
+    uint64_t endgame_sum = 0;
+    uint64_t deep_sum = 0;
+    int   deep_depth = 0;
+    float deep_cutoff = 0.0f;
+    bool  dg_diag = false;
     float cutoff     = 3e-3f;
     bool  headless   = false;
     bool  quiet      = false;
@@ -72,6 +81,20 @@ static std::FILE* g_dump = nullptr;
 static std::mutex g_dump_mu;
 static std::vector<Board> g_starts;
 static long g_start_off = 0;
+static std::atomic<uint64_t> g_dg_moves{0}, g_dg_disagree{0};
+
+static uint64_t tile_sum(Board b) {
+    uint64_t t = 0;
+    for (int i = 0; i < 16; ++i) if (tile_at(b, i)) t += uint64_t(1) << tile_at(b, i);
+    return t;
+}
+
+static uint64_t splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
 
 template <class Eval>
 static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, int depth) {
@@ -119,12 +142,23 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
     Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
     search.leaf_floor = o.leaf_floor;
+    search.leaf_dg = o.downgrade_leaf;
+    search.dead_value = o.dead_value;
     const bool split = o.search_threads > 1 || o.move_ms > 0;
     std::vector<std::unique_ptr<Search<Eval>>> ss;
     for (int k = 0; split && k < o.search_threads; ++k) {
         ss.push_back(std::make_unique<Search<Eval>>(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats));
         ss.back()->cutoff = o.cutoff;
         ss.back()->leaf_floor = o.leaf_floor;
+        ss.back()->leaf_dg = o.downgrade_leaf;
+        ss.back()->dead_value = o.dead_value;
+    }
+    std::unique_ptr<Search<Eval>> diag;
+    if (o.dg_diag && o.downgrade) {
+        diag = std::make_unique<Search<Eval>>(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, false);
+        diag->leaf_floor = o.leaf_floor;
+        diag->leaf_dg = o.downgrade;
+        diag->dead_value = o.dead_value;
     }
 
     Board b = start >= 0 ? g_starts[size_t(start) % g_starts.size()] : new_game();
@@ -133,14 +167,21 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
     auto t0 = std::chrono::steady_clock::now();
 
     for (;;) {
-        search.depth = pick_depth(o, b);
+        uint64_t sum = tile_sum(b);
+        const bool deep = o.deep_sum && sum >= o.deep_sum;
+        const float cut = deep ? o.deep_cutoff : o.cutoff;
+        const bool dead = o.dead_set && sum >= o.endgame_sum;
+        search.depth = deep ? o.deep_depth : pick_depth(o, b);
+        search.cutoff = cut;
+        search.use_dead = dead;
+        for (auto& s : ss) { s->cutoff = cut; s->use_dead = dead; }
         Board root = o.downgrade ? downgrade(b, o.downgrade) : b;
         int dir;
         if (!split) {
             dir = search.best_move(root);
         } else {
             for (auto& s : ss) s->begin();
-            if (o.move_ms <= 0) {
+            if (o.move_ms <= 0 || deep) {
                 dir = split_best(ss, root, search.depth);
             } else {
                 auto t1 = std::chrono::steady_clock::now();
@@ -161,6 +202,14 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
             }
         }
         if (dir < 0) break;
+
+        if (diag && max_exp(b) >= 15) {
+            diag->depth = search.depth;
+            diag->cutoff = cut;
+            diag->use_dead = dead;
+            ++g_dg_moves;
+            if (diag->best_move(b) != dir) ++g_dg_disagree;
+        }
 
         MoveOut m = apply_move(dir, b);
         if (!m.moved) break;
@@ -204,11 +253,12 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         }
 
         if (game_over(b)) break;
+        if (o.stop_sum && tile_sum(b) >= o.stop_sum) break;
     }
 
     res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     res.max_exponent = max_exp(b);
-    for (int i = 0; i < 16; ++i) if (tile_at(b, i)) res.board_sum += uint64_t(1) << tile_at(b, i);
+    res.board_sum = tile_sum(b);
     res.leaves = search.leaves;
     for (auto& x : ss) res.leaves += x->leaves;
     res.tt_probes = search.tt_probes;
@@ -302,6 +352,7 @@ static void run_workers(const Eval& eval, const Options& o) {
                     > o.max_seconds)
                 break;
             long k = g_starts.empty() ? -1 : g_start_off + long(w - 1) * o.games + g;
+            if (k >= 0 && o.seeded) seed_rng(splitmix64(o.seed ^ uint64_t(k) * 0x9E3779B97F4A7C15ULL));
             GameResult r = play_game(eval, o, false, k);
             std::lock_guard<std::mutex> lk(out);
             std::printf("%llu\t%d\t%d\t%.2f\t%llu\t%ld\n", (unsigned long long)r.score,
@@ -406,6 +457,9 @@ static void dispatch(const Eval& eval, const Options& o, const char* name) {
     else if (o.probe)    run_probe(eval);
     else if (o.bench)    run_bench(eval, o);
     else                 run_games(eval, o, name);
+    if (o.dg_diag)
+        std::fprintf(stderr, "dg-diag moves %llu disagree %llu\n",
+                     (unsigned long long)g_dg_moves, (unsigned long long)g_dg_disagree);
 }
 
 int main(int argc, char* argv[]) {
@@ -449,6 +503,19 @@ int main(int argc, char* argv[]) {
         else if (arg("--move-ms") && i + 1 < argc) o.move_ms = std::atof(argv[++i]);
         else if (arg("--leaf-floor") && i + 1 < argc) o.leaf_floor = float(std::atof(argv[++i]));
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
+        else if (arg("--downgrade-leaf") && i + 1 < argc) o.downgrade_leaf = std::atoi(argv[++i]);
+        else if (arg("--stop-sum") && i + 1 < argc) o.stop_sum = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg("--dead-value") && i + 1 < argc) { o.dead_value = float(std::atof(argv[++i])); o.dead_set = true; }
+        else if (arg("--endgame-sum") && i + 1 < argc) o.endgame_sum = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg("--deep-sum") && i + 1 < argc) {
+            unsigned long long s = 0;
+            if (std::sscanf(argv[++i], "%llu:%d:%f", &s, &o.deep_depth, &o.deep_cutoff) != 3 || o.deep_depth < 1) {
+                std::fprintf(stderr, "--deep-sum wants S:D:C, e.g. 60000:5:1e-3\n");
+                return 1;
+            }
+            o.deep_sum = s;
+        }
+        else if (arg("--dg-diag")) o.dg_diag = true;
         else if (arg("--start-file") && i + 1 < argc) {
             std::FILE* f = std::fopen(argv[++i], "rb");
             if (!f) { std::perror("--start-file"); return 1; }
@@ -493,6 +560,13 @@ int main(int argc, char* argv[]) {
                 "  --start-offset K first board index for worker 1\n"
                 "  --downgrade E    once the largest tile is 2^E, search a root with every tile\n"
                 "                   above the largest missing one halved (Guei; 15 = 32768)\n"
+                "  --downgrade-leaf E  search the real root, evaluate each leaf downgraded at 2^E\n"
+                "  --stop-sum S     end a game once its tiles sum to at least S\n"
+                "  --dead-value V   value a dead node at V instead of 0\n"
+                "  --endgame-sum S  only use --dead-value once the root's tiles sum to S\n"
+                "  --deep-sum S:D:C once the root sums to S, search at depth D with cutoff C\n"
+                "  --dg-diag        with --downgrade, count moves (max tile 2^15+) where\n"
+                "                   --downgrade-leaf would move differently, to stderr\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);
             return 0;
         }
