@@ -29,6 +29,7 @@ struct Options {
     bool  tt_stats   = false;
     int   dump_every = 50;
     int   dump_min_exp = 14;
+    int   downgrade = 0;
     float cutoff     = 3e-3f;
     bool  headless   = false;
     bool  quiet      = false;
@@ -59,6 +60,18 @@ struct GameResult {
     uint64_t tt_collisions = 0;
 };
 
+static Board downgrade(Board b, int min_exp) {
+    int mx = max_exp(b);
+    if (mx < min_exp) return b;
+    unsigned seen = 0;
+    for (int i = 0; i < 16; ++i) seen |= 1u << tile_at(b, i);
+    int m = mx - 1;
+    while (m > 0 && (seen >> m & 1)) --m;
+    if (m == 0) return b;
+    for (int i = 0; i < 16; ++i) { int e = tile_at(b, i); if (e > m) b = with_tile(b, i, e - 1); }
+    return b;
+}
+
 static std::FILE* g_dump = nullptr;
 static std::mutex g_dump_mu;
 
@@ -73,7 +86,7 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch) {
 
     for (;;) {
         search.depth = pick_depth(o, b);
-        int dir = search.best_move(b);
+        int dir = search.best_move(o.downgrade ? downgrade(b, o.downgrade) : b);
         if (dir < 0) break;
 
         MoveOut m = apply_move(dir, b);
@@ -343,6 +356,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--dump")      && i + 1 < argc) { g_dump = std::fopen(argv[++i], "ab"); if (!g_dump) { std::perror("--dump"); return 1; } }
         else if (arg("--dump-every") && i + 1 < argc) o.dump_every = std::max(1, std::atoi(argv[++i]));
         else if (arg("--dump-min-exp") && i + 1 < argc) o.dump_min_exp = std::atoi(argv[++i]);
+        else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
         else if (arg("--max-seconds") && i + 1 < argc) o.max_seconds = std::atof(argv[++i]);
         else if (arg("--quiet"))     o.quiet = true;
         else if (arg("--bench"))     o.bench = true;
@@ -371,6 +385,8 @@ int main(int argc, char* argv[]) {
                 "  --greedy         no search: rank moves by the evaluator alone (1 ply)\n"
                 "  --dump F         append a board every --dump-every N moves (50) once the\n"
                 "                   largest tile is 2^--dump-min-exp E (14) to F, raw\n"
+                "  --downgrade E    once the largest tile is 2^E, search a root with every tile\n"
+                "                   above the largest missing one halved (Guei; 15 = 32768)\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);
             return 0;
         }
