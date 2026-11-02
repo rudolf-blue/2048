@@ -38,6 +38,7 @@ struct Options {
     float leaf_floor = -1e30f;
     int   downgrade = 0;
     int   downgrade_leaf = 0;
+    uint64_t dg_max_sum = 0;
     uint64_t stop_sum = 0;
     bool  dead_set = false;
     float dead_value = 0.0f;
@@ -175,7 +176,8 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         search.cutoff = cut;
         search.use_dead = dead;
         for (auto& s : ss) { s->cutoff = cut; s->use_dead = dead; }
-        Board root = o.downgrade ? downgrade(b, o.downgrade) : b;
+        const bool dg = o.downgrade && (!o.dg_max_sum || sum < o.dg_max_sum);
+        Board root = dg ? downgrade(b, o.downgrade) : b;
         int dir;
         if (!split) {
             dir = search.best_move(root);
@@ -504,6 +506,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--leaf-floor") && i + 1 < argc) o.leaf_floor = float(std::atof(argv[++i]));
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
         else if (arg("--downgrade-leaf") && i + 1 < argc) o.downgrade_leaf = std::atoi(argv[++i]);
+        else if (arg("--dg-max-sum") && i + 1 < argc) o.dg_max_sum = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--stop-sum") && i + 1 < argc) o.stop_sum = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--dead-value") && i + 1 < argc) { o.dead_value = float(std::atof(argv[++i])); o.dead_set = true; }
         else if (arg("--endgame-sum") && i + 1 < argc) o.endgame_sum = std::strtoull(argv[++i], nullptr, 10);
@@ -561,6 +564,7 @@ int main(int argc, char* argv[]) {
                 "  --downgrade E    once the largest tile is 2^E, search a root with every tile\n"
                 "                   above the largest missing one halved (Guei; 15 = 32768)\n"
                 "  --downgrade-leaf E  search the real root, evaluate each leaf downgraded at 2^E\n"
+                "  --dg-max-sum S   only apply --downgrade while the root's tiles sum below S\n"
                 "  --stop-sum S     end a game once its tiles sum to at least S\n"
                 "  --dead-value V   value a dead node at V instead of 0\n"
                 "  --endgame-sum S  only use --dead-value once the root's tiles sum to S\n"
@@ -612,6 +616,10 @@ int main(int argc, char* argv[]) {
 
     static ntuple::Network net;
     std::string err;
+#ifdef NTUPLE_SUM_STAGE
+    std::fprintf(stderr, "solver: stage rule: tile sum >= %u -> stage %d, else max tile (from %d, capped at %d)\n",
+                 ntuple::SUM_STAGE, ntuple::N_STAGES - 1, 1 << ntuple::STAGE_BASE_EXP, ntuple::N_STAGES - 2);
+#endif
     if (net.load(ntuple_path, &err)) {
         std::fprintf(stderr, "solver: loaded n-tuple weights from %s\n", ntuple_path.c_str());
         dispatch(NTupleEvaluator{&net}, o, "n-tuple");

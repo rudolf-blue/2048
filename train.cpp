@@ -88,6 +88,17 @@ static bool weights_sane(const ntuple::Network& net, double* worst = nullptr,
     return mx <= MAX_SANE_WEIGHT;
 }
 
+static uint64_t stage_hash(const ntuple::Network& net, int s) {
+    const float* base = &net.w[size_t(s) * ntuple::STAGE_SIZE];
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < ntuple::STAGE_SIZE; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &base[i], sizeof(bits));
+        h = (h ^ bits) * 0x100000001b3ULL;
+    }
+    return h;
+}
+
 static Window snapshot(const Stats& s) {
     Window w;
     w.games = s.games.load();
@@ -132,6 +143,7 @@ int main(int argc, char* argv[]) {
     int      act_dg = 0;
     float    alpha_final = -1.0f;
     double   anneal_hours = 0.0;
+    int      train_stage = -1;
 
     for (int i = 1; i < argc; ++i) {
         auto arg = [&](const char* name) { return std::strcmp(argv[i], name) == 0; };
@@ -166,6 +178,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--act-downgrade") && i + 1 < argc) act_dg = std::atoi(argv[++i]);
         else if (arg("--alpha-final") && i + 1 < argc) alpha_final = float(std::atof(argv[++i]));
         else if (arg("--anneal-hours") && i + 1 < argc) anneal_hours = std::atof(argv[++i]);
+        else if (arg("--train-stage") && i + 1 < argc) train_stage = std::atoi(argv[++i]);
         else if (arg("--help") || arg("-h")) {
             std::printf(
                 "usage: %s [options]\n"
@@ -203,12 +216,22 @@ int main(int argc, char* argv[]) {
                 "  --eps P          play a random move with probability P (target stays greedy)\n"
                 "  --act-downgrade E  once the largest tile is 2^E, pick moves as solver --downgrade\n"
                 "                   does; the update and target stay on the real board\n"
-                "  --alpha-final F  anneal alpha linearly to F over --anneal-hours H\n", argv[0]);
+                "  --alpha-final F  anneal alpha linearly to F over --anneal-hours H\n"
+                "  --train-stage K  update only stage K (self-play still plays every stage);\n"
+                "                   accumulators are kept for K alone, in FILE.tc.sK\n", argv[0]);
             return 0;
         }
     }
 
     threads = std::max(1, std::min(threads, 256));
+    if (train_stage < -1 || train_stage >= ntuple::N_STAGES) {
+        std::fprintf(stderr, "train: --train-stage must be 0..%d\n", ntuple::N_STAGES - 1);
+        return 1;
+    }
+    auto tc_file = [&](const std::string& p) {
+        std::string t = ntuple::Network::tc_path(p);
+        return train_stage >= 0 ? t + ".s" + std::to_string(train_stage) : t;
+    };
 
     if (alpha < 0.0f) {
         float base = use_tc ? 0.3f : 0.03f;
@@ -221,6 +244,7 @@ int main(int argc, char* argv[]) {
     net.l2_center = l2_center;
     net.wclip = wclip;
     net.sround = sround;
+    net.train_stage = train_stage;
     if (use_tc) net.enable_tc();
     bool warm = false;
     if (!resume_path.empty()) {
@@ -228,8 +252,13 @@ int main(int argc, char* argv[]) {
         if (net.load(resume_path, &err)) {
             std::printf("resuming from %s\n", resume_path.c_str());
             if (use_tc && tc_state) {
-                std::string tcp = ntuple::Network::tc_path(resume_path), tcerr;
-                switch (net.load_tc(tcp, &tcerr)) {
+                std::string tcp = tc_file(resume_path), tcerr;
+                auto got = net.load_tc(tcp, &tcerr);
+                if (got == ntuple::Network::TcLoad::Absent && train_stage >= 0) {
+                    tcp = ntuple::Network::tc_path(resume_path);
+                    got = net.load_tc(tcp, &tcerr);
+                }
+                switch (got) {
                 case ntuple::Network::TcLoad::Loaded:
                     std::printf("resuming accumulators from %s\n", tcp.c_str());
                     break;
@@ -254,15 +283,26 @@ int main(int argc, char* argv[]) {
     double weights_mb = double(net.w.size() * sizeof(float)) / (1024.0 * 1024.0);
     std::printf("network        %d patterns x %d cells x %d symmetries = %d features/eval\n",
                 ntuple::N_PATTERNS, ntuple::PATTERN_LEN, ntuple::N_SYMMETRY, ntuple::N_FEATURES);
+#ifdef NTUPLE_SUM_STAGE
+    std::printf("stages         %d (tile sum >= %u -> stage %d, else largest tile from %d)\n",
+                ntuple::N_STAGES, ntuple::SUM_STAGE, ntuple::N_STAGES - 1, 1 << ntuple::STAGE_BASE_EXP);
+#else
     std::printf("stages         %d (by largest tile, from %d)\n",
                 ntuple::N_STAGES, 1 << ntuple::STAGE_BASE_EXP);
+#endif
     std::printf("memory         %.0f MB weights", weights_mb);
-    if (use_tc) std::printf(" + %.0f MB temporal-coherence accumulators", 2 * weights_mb);
+    const double tc_mb = double(net.tc_acc.size() * sizeof(net.tc_acc[0])) / (1024.0 * 1024.0);
+    if (use_tc) std::printf(" + %.0f MB temporal-coherence accumulators", tc_mb);
     std::printf("\n");
     std::printf("training       %llu games, alpha %.4g%s, l2 %g%s, clip %g%s, restart %g, %d thread%s\n\n",
                 (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip, sround ? ", sround" : "", restart_p,
                 threads, threads == 1 ? "" : "s");
     if (eps > 0.0f) std::printf("explore        eps %g\n", eps);
+    std::vector<uint64_t> hash_before;
+    if (train_stage >= 0) {
+        std::printf("train-stage    %d (other stages frozen)\n", train_stage);
+        for (int s = 0; s < ntuple::N_STAGES; ++s) hash_before.push_back(stage_hash(net, s));
+    }
     if (alpha_final >= 0.0f && anneal_hours > 0.0)
         std::printf("anneal         alpha %.4g -> %.4g over %gh\n", alpha, alpha_final, anneal_hours);
 
@@ -427,7 +467,7 @@ int main(int argc, char* argv[]) {
                 bool tc_due = tc_save_seconds > 0.0 &&
                     std::chrono::duration<double>(now_t - last_tc_save).count() >= tc_save_seconds;
                 if (use_tc && tc_state && (tc_state_every_save || tc_due)) {
-                    net.save_tc(ntuple::Network::tc_path(out_path));
+                    net.save_tc(tc_file(out_path));
                     last_tc_save = now_t;
                 }
             }
@@ -438,6 +478,22 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < threads; ++i) pool.emplace_back(worker, i);
     worker(0);
     for (auto& t : pool) t.join();
+
+    if (train_stage >= 0) {
+        bool same = true;
+        std::printf("\nstage hashes   (%llu updates skipped on other stages)\n",
+                    (unsigned long long)net.stage_skipped.load());
+        for (int s = 0; s < ntuple::N_STAGES; ++s) {
+            uint64_t h = stage_hash(net, s);
+            bool changed = h != hash_before[s];
+            if (s != train_stage && changed) same = false;
+            std::printf("  stage %d  %016llx -> %016llx  %s\n", s,
+                        (unsigned long long)hash_before[s], (unsigned long long)h,
+                        s == train_stage ? (changed ? "trained" : "unchanged (trained stage)")
+                                         : (changed ? "CHANGED" : "unchanged"));
+        }
+        std::printf("other stages   %s\n", same ? "unchanged" : "CHANGED");
+    }
 
     double max_abs = 0.0;
     uint64_t nonfinite = 0, over_bound = 0;
@@ -469,9 +525,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (use_tc && tc_state) {
-        std::string tcp = ntuple::Network::tc_path(out_path);
+        std::string tcp = tc_file(out_path);
         if (net.save_tc(tcp))
-            std::printf("accumulators   %s (%.0f MB)\n", tcp.c_str(), 2 * weights_mb);
+            std::printf("accumulators   %s (%.0f MB)\n", tcp.c_str(), tc_mb);
         else
             std::fprintf(stderr, "train: failed to write %s, the weights are safe, "
                                  "the next resume just starts TC from zero\n", tcp.c_str());

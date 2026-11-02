@@ -57,12 +57,33 @@ constexpr int N_FEATURES  = N_PATTERNS * N_SYMMETRY;
 
 constexpr int STAGE_BASE_EXP = 11;
 
+#ifdef NTUPLE_SUM_STAGE
+static_assert(N_STAGES >= 2, "NTUPLE_SUM_STAGE needs at least 2 stages");
+constexpr uint32_t SUM_STAGE = NTUPLE_SUM_STAGE;
+static_assert(SUM_STAGE > 0 && SUM_STAGE < (1u << 24), "NTUPLE_SUM_STAGE must fit in 24 bits");
+inline int stage_of(Board b) {
+    uint32_t t = 0;
+    int mx = 0;
+    for (int i = 0; i < 16; ++i) {
+        int e = tile_at(b, i);
+        t += (1u << e) & ~1u;
+        mx = e > mx ? e : mx;
+    }
+    if (t >= SUM_STAGE) return N_STAGES - 1;
+    int s = mx - STAGE_BASE_EXP + 1;
+    if (s < 0) s = 0;
+    if (s > N_STAGES - 2) s = N_STAGES - 2;
+    return s;
+}
+#else
+constexpr uint32_t SUM_STAGE = 0;
 inline int stage_of(Board b) {
     int s = max_exp(b) - STAGE_BASE_EXP + 1;
     if (s < 0) s = 0;
     if (s >= N_STAGES) s = N_STAGES - 1;
     return s;
 }
+#endif
 
 #if NTUPLE_LEN == 4
 constexpr int PATTERNS[N_PATTERNS][PATTERN_LEN] = {
@@ -167,6 +188,9 @@ struct Network {
     std::vector<TcPair> tc_acc;
     bool  tc = false;
     std::atomic<bool> frozen{false};
+    int    train_stage = -1;
+    size_t tc_off = 0;
+    std::atomic<uint64_t> stage_skipped{0};
     float l2 = 0.0f;
     bool  l2_center = false;
     float wclip = 0.0f;
@@ -186,7 +210,8 @@ struct Network {
     }
 
     void enable_tc() {
-        tc_acc.assign(w.size(), TcPair{0.0f, 0.0f});
+        if (train_stage >= 0) tc_off = size_t(train_stage) * STAGE_SIZE;
+        tc_acc.assign(train_stage >= 0 ? STAGE_SIZE : w.size(), TcPair{0.0f, 0.0f});
         tc = true;
     }
 
@@ -388,12 +413,14 @@ struct Network {
 
     inline void update_toward(Board b, float target, float alpha) {
         int st = stage_of(b);
+        if (train_stage >= 0 && st != train_stage) { stage_skipped.fetch_add(1, std::memory_order_relaxed); return; }
         ensure_seeded(st);
         update_raw(b, st, target - value(b), alpha);
     }
 
     inline void update(Board b, float error, float alpha) {
         int st = stage_of(b);
+        if (train_stage >= 0 && st != train_stage) { stage_skipped.fetch_add(1, std::memory_order_relaxed); return; }
         ensure_seeded(st);
         update_raw(b, st, error, alpha);
     }
@@ -442,7 +469,7 @@ struct Network {
                 size_t i = table + idx[p][q];
                 const float g = decay != 0.0f ? step - decay * (w[i] - pull_to) : step;
                 if (tc) {
-                    TcPair& acc = tc_acc[i];
+                    TcPair& acc = tc_acc[i - tc_off];
                     float abs_sum = acc.abs;
                     float rate = (abs_sum > 0.0f) ? std::fabs(acc.net) / abs_sum : resume_rate;
                     if (rate > 1.0f) rate = 1.0f;
@@ -472,13 +499,14 @@ struct Network {
         std::lock_guard<std::mutex> guard(io_mutex);
         std::memcpy(&w[size_t(s) * STAGE_SIZE], &w[size_t(s - 1) * STAGE_SIZE],
                     STAGE_SIZE * sizeof(float));
-        if (tc)
+        if (tc && tc_acc.size() == w.size())
             std::memcpy(&tc_acc[size_t(s) * STAGE_SIZE], &tc_acc[size_t(s - 1) * STAGE_SIZE],
                         STAGE_SIZE * sizeof(TcPair));
     }
 
     int promote_stages() {
         int promoted = 0;
+        if (train_stage >= 0) return 0;
         for (int s = 1; s < N_STAGES; ++s) {
             if (stage_updates[s].load() != 0) continue;
             if (stage_updates[s - 1].load() == 0) continue;
@@ -490,13 +518,14 @@ struct Network {
 
     static constexpr uint32_t MAGIC   = 0x5055544E;
     static constexpr uint32_t VERSION = 2;
+    static constexpr uint32_t HEAD_VERSION = VERSION | (SUM_STAGE << 8);
 
     bool save(const std::string& path) const {
         std::lock_guard<std::mutex> guard(io_mutex);
         std::string tmp = path + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         if (!f) return false;
-        uint32_t head[5] = {MAGIC, VERSION, uint32_t(N_PATTERNS),
+        uint32_t head[5] = {MAGIC, HEAD_VERSION, uint32_t(N_PATTERNS),
                             uint32_t(PATTERN_LEN), uint32_t(N_STAGES)};
         bool ok = std::fwrite(head, sizeof(head), 1, f) == 1;
         ok = ok && std::fwrite(PATTERNS, sizeof(PATTERNS), 1, f) == 1;
@@ -525,7 +554,15 @@ struct Network {
         uint32_t head[5] = {0, 0, 0, 0, 0};
         if (std::fread(head, sizeof(head), 1, f) != 1) return fail(path + " is truncated");
         if (head[0] != MAGIC)   return fail(path + " is not an n-tuple weight file");
-        if (head[1] != VERSION) return fail(path + " has an incompatible format version");
+        if ((head[1] & 0xff) != VERSION) return fail(path + " has an incompatible format version");
+        const uint32_t file_sum = head[1] >> 8;
+        if (file_sum != SUM_STAGE) {
+            char buf[220];
+            std::snprintf(buf, sizeof(buf), "%s has stage rule sum>=%u, this build sum>=%u "
+                          "(0 = max tile only)", path.c_str(), file_sum, SUM_STAGE);
+            if (file_sum != 0) return fail(buf);
+            std::fprintf(stderr, "ntuple: %s\n", buf);
+        }
         if (head[2] != N_PATTERNS || head[3] != PATTERN_LEN ||
             head[4] == 0 || head[4] > uint32_t(N_STAGES)) {
             char buf[220];
@@ -584,6 +621,7 @@ struct Network {
 
     static constexpr uint32_t TC_MAGIC   = 0x41435450;
     static constexpr uint32_t TC_VERSION = 1;
+    static constexpr uint32_t TC_HEAD_VERSION = TC_VERSION | (SUM_STAGE << 8);
 
     enum class TcLoad { Loaded, Absent, Rejected };
 
@@ -595,8 +633,8 @@ struct Network {
         std::string tmp = path + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         if (!f) return false;
-        uint32_t head[6] = {TC_MAGIC, TC_VERSION, uint32_t(N_PATTERNS),
-                            uint32_t(PATTERN_LEN), uint32_t(N_STAGES),
+        uint32_t head[6] = {TC_MAGIC, TC_HEAD_VERSION, uint32_t(N_PATTERNS),
+                            uint32_t(PATTERN_LEN), uint32_t(tc_acc.size() / STAGE_SIZE),
                             uint32_t(sizeof(TcPair))};
         uint64_t pairs = uint64_t(tc_acc.size());
         bool ok = std::fwrite(head, sizeof(head), 1, f) == 1;
@@ -632,8 +670,10 @@ struct Network {
             return reject(path + " is truncated");
         if (head[0] != TC_MAGIC)
             return reject(path + " is not a temporal-coherence sidecar");
-        if (head[1] != TC_VERSION)
+        if ((head[1] & 0xff) != TC_VERSION)
             return reject(path + " has an incompatible sidecar version");
+        if ((head[1] >> 8) != 0 && (head[1] >> 8) != SUM_STAGE)
+            return reject(path + " has a different stage rule");
         if (head[2] != uint32_t(N_PATTERNS) || head[3] != uint32_t(PATTERN_LEN) ||
             head[5] != uint32_t(sizeof(TcPair)) ||
             head[4] == 0 || head[4] > uint32_t(N_STAGES) ||
@@ -658,16 +698,22 @@ struct Network {
                                                     : " has trailing bytes"));
         if (std::fseek(f, here, SEEK_SET) != 0) return reject(path + " is not seekable");
 
+        const int file_stages = int(head[4]);
+        if (tc_acc.size() != w.size()) {
+            long src = long(std::min(train_stage, file_stages - 1)) * long(STAGE_SIZE);
+            if (std::fseek(f, here + src * long(sizeof(TcPair)), SEEK_SET) != 0)
+                return reject(path + " is not seekable");
+        }
+        const size_t want = tc_acc.size() != w.size() ? tc_acc.size() : size_t(pairs);
         const size_t CHUNK = size_t(1) << 23;
-        for (size_t off = 0; off < size_t(pairs); off += CHUNK) {
-            size_t n = std::min(CHUNK, size_t(pairs) - off);
+        for (size_t off = 0; off < want; off += CHUNK) {
+            size_t n = std::min(CHUNK, want - off);
             if (std::fread(tc_acc.data() + off, sizeof(TcPair), n, f) != n)
                 return reject(path + " could not be read");
         }
         std::fclose(f);
 
-        const int file_stages = int(head[4]);
-        for (int s = file_stages; s < N_STAGES; ++s)
+        for (int s = file_stages; s < N_STAGES && tc_acc.size() == w.size(); ++s)
             std::memcpy(&tc_acc[size_t(s) * STAGE_SIZE], &tc_acc[size_t(s - 1) * STAGE_SIZE],
                         STAGE_SIZE * sizeof(TcPair));
 
@@ -680,7 +726,7 @@ struct Network {
         if (scrubbed)
             std::fprintf(stderr, "ntuple: zeroed %llu non-finite accumulator pair%s from %s\n",
                          (unsigned long long)scrubbed, scrubbed == 1 ? "" : "s", path.c_str());
-        if (file_stages < N_STAGES)
+        if (file_stages < N_STAGES && tc_acc.size() == w.size())
             std::fprintf(stderr, "ntuple: grew %d-stage accumulator sidecar to %d stages\n",
                          file_stages, N_STAGES);
 
