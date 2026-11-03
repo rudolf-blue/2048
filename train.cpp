@@ -132,6 +132,7 @@ int main(int argc, char* argv[]) {
     double tc_warmup_seconds = 0.0;
     float    l2 = 0.0f;
     bool     l2_center = false;
+    float    wd = 0.0f;
     float    wclip = 0.0f;
     bool     sround = false;
     float    restart_p = 0.0f;
@@ -167,6 +168,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--tc-warmup-seconds") && i + 1 < argc) tc_warmup_seconds = std::atof(argv[++i]);
         else if (arg("--l2") && i + 1 < argc) l2 = float(std::atof(argv[++i]));
         else if (arg("--l2-center")) l2_center = true;
+        else if (arg("--wd") && i + 1 < argc) wd = float(std::atof(argv[++i]));
         else if (arg("--wclip") && i + 1 < argc) wclip = float(std::atof(argv[++i]));
         else if (arg("--sround")) sround = true;
         else if (arg("--restart") && i + 1 < argc) restart_p = float(std::atof(argv[++i]));
@@ -205,6 +207,7 @@ int main(int argc, char* argv[]) {
                 "  --l2 F           pull each updated weight toward 0 by alpha*F*w (default 0)\n"
                 "  --l2-center      pull toward the mean of the board's active weights instead,\n"
                 "                   so the board's value is unchanged by the pull\n"
+                "  --wd F           shrink each visited weight by F*w per visit, outside TC\n"
                 "  --wclip F        keep every trained weight within [-F, F] (TC only)\n"
                 "  --sround         round weight updates stochastically, so small steps survive\n"
                 "  --restart P      start a share P of games from a board this worker saw at\n"
@@ -242,6 +245,7 @@ int main(int argc, char* argv[]) {
     net.tc_decay = tc_decay;
     net.l2 = l2;
     net.l2_center = l2_center;
+    net.wd = wd;
     net.wclip = wclip;
     net.sround = sround;
     net.train_stage = train_stage;
@@ -298,6 +302,7 @@ int main(int argc, char* argv[]) {
                 (unsigned long long)total_games, alpha, use_tc ? " (TC)" : "", l2, l2_center ? " centered" : "", wclip, sround ? ", sround" : "", restart_p,
                 threads, threads == 1 ? "" : "s");
     if (eps > 0.0f) std::printf("explore        eps %g\n", eps);
+    if (wd > 0.0f) std::printf("weight decay   %g per visit\n", wd);
     std::vector<uint64_t> hash_before;
     if (train_stage >= 0) {
         std::printf("train-stage    %d (other stages frozen)\n", train_stage);

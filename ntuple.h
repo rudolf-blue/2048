@@ -192,6 +192,7 @@ struct Network {
     size_t tc_off = 0;
     std::atomic<uint64_t> stage_skipped{0};
     float l2 = 0.0f;
+    float wd = 0.0f;
     bool  l2_center = false;
     float wclip = 0.0f;
     bool  sround = false;
@@ -474,13 +475,14 @@ struct Network {
                     float rate = (abs_sum > 0.0f) ? std::fabs(acc.net) / abs_sum : resume_rate;
                     if (rate > 1.0f) rate = 1.0f;
                     if (move_w) {
-                        w[i] = sround ? add_sr(w[i], rate * g) : w[i] + rate * g;
+                        float d = rate * g - wd * w[i];
+                        w[i] = sround ? add_sr(w[i], d) : w[i] + d;
                         if (wclip > 0.0f) w[i] = std::clamp(w[i], -wclip, wclip);
                     }
                     acc.net = tc_decay * acc.net + g;
                     acc.abs = tc_decay * abs_sum + std::fabs(g);
                 } else if (move_w) {
-                    w[i] = sround ? add_sr(w[i], g) : w[i] + g;
+                    w[i] = sround ? add_sr(w[i], g - wd * w[i]) : w[i] + g - wd * w[i];
                 }
             }
         }
