@@ -591,9 +591,13 @@ int main(int argc, char* argv[]) {
     }
 
 #ifdef TILE16
-    if (force_heuristic || !mlp_path.empty()) {
+    if (!mlp_path.empty()) {
         std::fprintf(stderr, "solver: the TILE16 build evaluates n-tuple weights only\n");
         return 1;
+    }
+    if (force_heuristic) {
+        dispatch(heur::Evaluator{}, o, "heuristic");
+        return 0;
     }
 #else
     if (force_heuristic) {

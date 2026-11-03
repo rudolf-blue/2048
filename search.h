@@ -77,6 +77,37 @@ struct Evaluator {
 
 }
 
+#else
+namespace heur {
+inline void init() {}
+inline float row_value(const int* t) {
+    float sum = 0.0f, ml = 0.0f, mr = 0.0f;
+    int empty = 0, merges = 0, counter = 0;
+    for (int i = 0; i < 4; ++i) {
+        sum += std::pow(float(t[i]), 3.5f);
+        if (t[i] == 0) { ++empty; continue; }
+        counter = (counter > 0 && t[i - 1] == t[i]) ? counter + 1 : 1;
+        if (counter == 2) { ++merges; counter = 0; }
+    }
+    for (int i = 0; i < 3; ++i) {
+        float a = std::pow(float(t[i]), 4.0f), b = std::pow(float(t[i + 1]), 4.0f);
+        if (a > b) ml += a - b; else mr += b - a;
+    }
+    return 200000.0f + 270.0f * empty + 700.0f * merges - 47.0f * std::min(ml, mr) - 11.0f * sum;
+}
+struct Evaluator {
+    static constexpr bool score_units = false;
+    float value(Board b) const {
+        float v = 0.0f;
+        for (int r = 0; r < 4; ++r) {
+            int row[4], col[4];
+            for (int i = 0; i < 4; ++i) { row[i] = tile_at(b, 4 * r + i); col[i] = tile_at(b, 4 * i + r); }
+            v += row_value(row) + row_value(col);
+        }
+        return v;
+    }
+};
+}
 #endif
 
 struct NTupleEvaluator {
