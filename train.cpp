@@ -133,6 +133,7 @@ int main(int argc, char* argv[]) {
     float    l2 = 0.0f;
     bool     l2_center = false;
     float    wd = 0.0f;
+    double   gwd = 0.0;
     float    wclip = 0.0f;
     bool     sround = false;
     float    restart_p = 0.0f;
@@ -169,6 +170,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--l2") && i + 1 < argc) l2 = float(std::atof(argv[++i]));
         else if (arg("--l2-center")) l2_center = true;
         else if (arg("--wd") && i + 1 < argc) wd = float(std::atof(argv[++i]));
+        else if (arg("--gwd") && i + 1 < argc) gwd = std::atof(argv[++i]);
         else if (arg("--wclip") && i + 1 < argc) wclip = float(std::atof(argv[++i]));
         else if (arg("--sround")) sround = true;
         else if (arg("--restart") && i + 1 < argc) restart_p = float(std::atof(argv[++i]));
@@ -208,6 +210,7 @@ int main(int argc, char* argv[]) {
                 "  --l2-center      pull toward the mean of the board's active weights instead,\n"
                 "                   so the board's value is unchanged by the pull\n"
                 "  --wd F           shrink each visited weight by F*w per visit, outside TC\n"
+                "  --gwd F          shrink every weight (just the --train-stage one) by F per hour, at saves\n"
                 "  --wclip F        keep every trained weight within [-F, F] (TC only)\n"
                 "  --sround         round weight updates stochastically, so small steps survive\n"
                 "  --restart P      start a share P of games from a board this worker saw at\n"
@@ -303,6 +306,7 @@ int main(int argc, char* argv[]) {
                 threads, threads == 1 ? "" : "s");
     if (eps > 0.0f) std::printf("explore        eps %g\n", eps);
     if (wd > 0.0f) std::printf("weight decay   %g per visit\n", wd);
+    if (gwd > 0.0) std::printf("global decay   %g per hour\n", gwd);
     std::vector<uint64_t> hash_before;
     if (train_stage >= 0) {
         std::printf("train-stage    %d (other stages frozen)\n", train_stage);
@@ -324,7 +328,7 @@ int main(int argc, char* argv[]) {
     Window last;
     auto t_start = std::chrono::steady_clock::now();
     auto t_last = t_start;
-    auto last_save = t_start;
+    auto last_save = t_start, last_gwd = t_start;
     auto last_tc_save = t_start;
 
     auto splitmix64 = [](uint64_t x) {
@@ -463,6 +467,14 @@ int main(int argc, char* argv[]) {
                                  worst, (unsigned long long)over, out_path.c_str());
                     abort_flag.store(true, std::memory_order_relaxed);
                     return;
+                }
+                if (gwd > 0.0) {
+                    double h = std::chrono::duration<double>(now_t - last_gwd).count() / 3600.0;
+                    float f = float(std::max(0.0, 1.0 - gwd * h));
+                    size_t a = train_stage >= 0 ? size_t(train_stage) * ntuple::STAGE_SIZE : 0;
+                    size_t e = train_stage >= 0 ? a + ntuple::STAGE_SIZE : net.w.size();
+                    for (size_t i = a; i < e; ++i) net.w[i] *= f;
+                    last_gwd = now_t;
                 }
                 int promoted = net.promote_stages();
                 if (promoted)
