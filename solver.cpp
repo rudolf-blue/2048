@@ -39,6 +39,8 @@ struct Options {
     int   downgrade = 0;
     bool  dg_low = false;
     float goal_value = 0.0f;
+    int   ext_empty = 0;
+    float ext_cut = 0.0f;
     int   downgrade_leaf = 0;
     uint64_t dg_max_sum = 0;
     uint64_t stop_sum = 0;
@@ -148,6 +150,7 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
     search.leaf_dg = o.downgrade_leaf;
     search.leaf_low = o.dg_low;
     search.goal_value = o.goal_value;
+    search.ext_empty = o.ext_empty; search.ext_cut = o.ext_cut;
     search.dead_value = o.dead_value;
     const bool split = o.search_threads > 1 || o.move_ms > 0;
     std::vector<std::unique_ptr<Search<Eval>>> ss;
@@ -158,6 +161,7 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         ss.back()->leaf_dg = o.downgrade_leaf;
         ss.back()->leaf_low = o.dg_low;
         ss.back()->goal_value = o.goal_value;
+        ss.back()->ext_empty = o.ext_empty; ss.back()->ext_cut = o.ext_cut;
         ss.back()->dead_value = o.dead_value;
     }
     std::unique_ptr<Search<Eval>> diag;
@@ -513,6 +517,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
         else if (arg("--downgrade-leaf") && i + 1 < argc) o.downgrade_leaf = std::atoi(argv[++i]);
         else if (arg("--dg-low")) o.dg_low = true;
+        else if (arg("--danger") && i + 1 < argc) std::sscanf(argv[++i], "%d:%f", &o.ext_empty, &o.ext_cut);
         else if (arg("--goal-value") && i + 1 < argc) o.goal_value = float(std::atof(argv[++i]));
         else if (arg("--dg-max-sum") && i + 1 < argc) o.dg_max_sum = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--stop-sum") && i + 1 < argc) o.stop_sum = std::strtoull(argv[++i], nullptr, 10);
@@ -574,6 +579,7 @@ int main(int argc, char* argv[]) {
                 "  --downgrade-leaf E  search the real root, evaluate each leaf downgraded at 2^E\n"
                 "  --dg-low         with --downgrade-leaf, close the lowest gap, not the highest\n"
                 "  --goal-value G   value any leaf holding a 65536 tile at G\n"
+                "  --danger E:C     use cutoff C at chance nodes with at most E empty cells\n"
                 "  --dg-max-sum S   only apply --downgrade while the root's tiles sum below S\n"
                 "  --stop-sum S     end a game once its tiles sum to at least S\n"
                 "  --dead-value V   value a dead node at V instead of 0\n"

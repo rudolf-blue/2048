@@ -140,6 +140,8 @@ public:
     int   leaf_dg    = 0;
     bool  leaf_low   = false;
     float goal_value = 0.0f;
+    int   ext_empty  = 0;
+    float ext_cut    = 0.0f;
     bool  use_dead   = false;
     float dead_value = 0.0f;
     uint64_t leaves  = 0;
@@ -230,7 +232,8 @@ private:
     }
 
     float expect(Board b, int depth, float cprob) {
-        if (depth <= 0 || cprob < cutoff) {
+        const float cut = ext_empty && board_popcount(empty_mask(b)) <= ext_empty ? ext_cut : cutoff;
+        if (depth <= 0 || cprob < cut) {
             ++leaves;
             return leaf(b);
         }
