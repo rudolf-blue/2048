@@ -138,6 +138,8 @@ public:
     float leaf_floor = -1e30f;
     float cutoff     = 3e-3f;
     int   leaf_dg    = 0;
+    bool  leaf_low   = false;
+    float goal_value = 0.0f;
     bool  use_dead   = false;
     float dead_value = 0.0f;
     uint64_t leaves  = 0;
@@ -174,7 +176,8 @@ public:
 
 private:
     float leaf(Board b) const {
-        if (leaf_dg) b = downgrade(b, leaf_dg);
+        if (goal_value != 0.0f && max_exp(b) >= 16) return goal_value;
+        if (leaf_dg) b = downgrade(b, leaf_dg, leaf_low);
         return std::max(leaf_floor, ev_.value(b));
     }
 

@@ -37,6 +37,8 @@ struct Options {
     double move_ms = 0.0;
     float leaf_floor = -1e30f;
     int   downgrade = 0;
+    bool  dg_low = false;
+    float goal_value = 0.0f;
     int   downgrade_leaf = 0;
     uint64_t dg_max_sum = 0;
     uint64_t stop_sum = 0;
@@ -144,6 +146,8 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
     search.cutoff = o.cutoff;
     search.leaf_floor = o.leaf_floor;
     search.leaf_dg = o.downgrade_leaf;
+    search.leaf_low = o.dg_low;
+    search.goal_value = o.goal_value;
     search.dead_value = o.dead_value;
     const bool split = o.search_threads > 1 || o.move_ms > 0;
     std::vector<std::unique_ptr<Search<Eval>>> ss;
@@ -152,6 +156,8 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         ss.back()->cutoff = o.cutoff;
         ss.back()->leaf_floor = o.leaf_floor;
         ss.back()->leaf_dg = o.downgrade_leaf;
+        ss.back()->leaf_low = o.dg_low;
+        ss.back()->goal_value = o.goal_value;
         ss.back()->dead_value = o.dead_value;
     }
     std::unique_ptr<Search<Eval>> diag;
@@ -506,6 +512,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--leaf-floor") && i + 1 < argc) o.leaf_floor = float(std::atof(argv[++i]));
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
         else if (arg("--downgrade-leaf") && i + 1 < argc) o.downgrade_leaf = std::atoi(argv[++i]);
+        else if (arg("--dg-low")) o.dg_low = true;
+        else if (arg("--goal-value") && i + 1 < argc) o.goal_value = float(std::atof(argv[++i]));
         else if (arg("--dg-max-sum") && i + 1 < argc) o.dg_max_sum = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--stop-sum") && i + 1 < argc) o.stop_sum = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--dead-value") && i + 1 < argc) { o.dead_value = float(std::atof(argv[++i])); o.dead_set = true; }
@@ -564,6 +572,8 @@ int main(int argc, char* argv[]) {
                 "  --downgrade E    once the largest tile is 2^E, search a root with every tile\n"
                 "                   above the largest missing one halved (Guei; 15 = 32768)\n"
                 "  --downgrade-leaf E  search the real root, evaluate each leaf downgraded at 2^E\n"
+                "  --dg-low         with --downgrade-leaf, close the lowest gap, not the highest\n"
+                "  --goal-value G   value any leaf holding a 65536 tile at G\n"
                 "  --dg-max-sum S   only apply --downgrade while the root's tiles sum below S\n"
                 "  --stop-sum S     end a game once its tiles sum to at least S\n"
                 "  --dead-value V   value a dead node at V instead of 0\n"
