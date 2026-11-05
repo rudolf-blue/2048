@@ -142,6 +142,7 @@ public:
     float goal_value = 0.0f;
     int   ext_empty  = 0;
     float ext_cut    = 0.0f;
+    float apart_pen  = 0.0f;
     bool  use_dead   = false;
     float dead_value = 0.0f;
     uint64_t leaves  = 0;
@@ -179,8 +180,21 @@ public:
 private:
     float leaf(Board b) const {
         if (goal_value != 0.0f && max_exp(b) >= 16) return goal_value;
+        const float pen = apart_pen != 0.0f && top_apart(b) ? apart_pen : 0.0f;
         if (leaf_dg) b = downgrade(b, leaf_dg, leaf_low);
-        return std::max(leaf_floor, ev_.value(b));
+        return std::max(leaf_floor, ev_.value(b)) - pen;
+    }
+
+    static bool top_apart(Board b) {
+        const int mx = max_exp(b);
+        int p = 0; unsigned second = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int e = tile_at(b, i);
+            if (e == mx) p = i; else if (e == mx - 1) second |= 1u << i;
+        }
+        const unsigned around = (p % 4 ? 1u << (p - 1) : 0) | (p % 4 < 3 ? 1u << (p + 1) : 0)
+                              | (p > 3 ? 1u << (p - 4) : 0) | (p < 12 ? 1u << (p + 4) : 0);
+        return second && !(second & around);
     }
 
     struct Entry {

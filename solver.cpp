@@ -41,6 +41,8 @@ struct Options {
     float goal_value = 0.0f;
     int   ext_empty = 0;
     float ext_cut = 0.0f;
+    float apart_pen = 0.0f;
+    uint64_t apart_sum = 0;
     int   downgrade_leaf = 0;
     uint64_t dg_max_sum = 0;
     uint64_t stop_sum = 0;
@@ -185,7 +187,9 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         search.depth = deep ? o.deep_depth : pick_depth(o, b);
         search.cutoff = cut;
         search.use_dead = dead;
-        for (auto& s : ss) { s->cutoff = cut; s->use_dead = dead; }
+        const float pen = sum >= o.apart_sum ? o.apart_pen : 0.0f;
+        search.apart_pen = pen;
+        for (auto& s : ss) { s->cutoff = cut; s->use_dead = dead; s->apart_pen = pen; }
         const bool dg = o.downgrade && (!o.dg_max_sum || sum < o.dg_max_sum);
         Board root = dg ? downgrade(b, o.downgrade) : b;
         int dir;
@@ -517,6 +521,11 @@ int main(int argc, char* argv[]) {
         else if (arg("--downgrade") && i + 1 < argc) o.downgrade = std::atoi(argv[++i]);
         else if (arg("--downgrade-leaf") && i + 1 < argc) o.downgrade_leaf = std::atoi(argv[++i]);
         else if (arg("--dg-low")) o.dg_low = true;
+        else if (arg("--apart-pen") && i + 1 < argc) {
+            unsigned long long a = 0;
+            std::sscanf(argv[++i], "%f:%llu", &o.apart_pen, &a);
+            o.apart_sum = a;
+        }
         else if (arg("--danger") && i + 1 < argc) std::sscanf(argv[++i], "%d:%f", &o.ext_empty, &o.ext_cut);
         else if (arg("--goal-value") && i + 1 < argc) o.goal_value = float(std::atof(argv[++i]));
         else if (arg("--dg-max-sum") && i + 1 < argc) o.dg_max_sum = std::strtoull(argv[++i], nullptr, 10);
@@ -579,6 +588,7 @@ int main(int argc, char* argv[]) {
                 "  --downgrade-leaf E  search the real root, evaluate each leaf downgraded at 2^E\n"
                 "  --dg-low         with --downgrade-leaf, close the lowest gap, not the highest\n"
                 "  --goal-value G   value any leaf holding a 65536 tile at G\n"
+                "  --apart-pen V:S  once the root sums to S, leaves whose top two tiles aren't adjacent cost V\n"
                 "  --danger E:C     use cutoff C at chance nodes with at most E empty cells\n"
                 "  --dg-max-sum S   only apply --downgrade while the root's tiles sum below S\n"
                 "  --stop-sum S     end a game once its tiles sum to at least S\n"
