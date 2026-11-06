@@ -156,7 +156,7 @@ static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, i
 
 template <class Eval>
 static GameResult play_game(const Eval& eval, const Options& o, bool watch, long start = -1,
-                            const GameResult* prev = nullptr, uint64_t until = 0) {
+                            const GameResult* from = nullptr, uint64_t until = 0) {
     Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
     search.leaf_floor = o.leaf_floor;
@@ -185,10 +185,10 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         diag->dead_value = o.dead_value;
     }
 
-    Board b = prev ? prev->board : start >= 0 ? g_starts[size_t(start) % g_starts.size()] : new_game();
+    Board b = from ? from->board : start >= 0 ? g_starts[size_t(start) % g_starts.size()] : new_game();
     GameResult res;
     bool dumped = false;
-    if (prev) { res.score = prev->score; res.moves = prev->moves; dumped = prev->dumped; }
+    if (from) { res.score = from->score; res.moves = from->moves; dumped = from->dumped; }
     auto t0 = std::chrono::steady_clock::now();
 
     for (;;) {
@@ -300,7 +300,7 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
 
     res.dumped = dumped;
 
-    if (o.headless && !prev && !until)
+    if (o.headless && !from && !until)
         std::printf("GAMEOVER %llu %d %d\n", (unsigned long long)res.score,
                     res.max_exponent, res.moves);
 
@@ -747,6 +747,10 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "solver: %s\n", err.c_str());
         return 1;
 #else
+        if (!net2_path.empty()) {
+            std::fprintf(stderr, "solver: %s\n", err.c_str());
+            return 1;
+        }
         std::fprintf(stderr, "solver: %s, falling back to the heuristic evaluator\n"
                              "        train a network with:  make train && ./train --games 50000\n",
                      err.c_str());
