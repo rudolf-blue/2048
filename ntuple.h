@@ -1,4 +1,5 @@
-#pragma once
+#ifndef NTUPLE_H
+#define NTUPLE_H
 
 #ifndef NTUPLE_LEN
 #define NTUPLE_LEN 5
@@ -31,7 +32,10 @@
 
 #include "board_cfg.h"
 
-namespace ntuple {
+#ifndef NTUPLE_NS
+#define NTUPLE_NS ntuple
+#endif
+namespace NTUPLE_NS {
 
 #ifdef TILE16
 inline int ntup_cell(Board b, int i) { int e = tile_at(b, i); return e < 16 ? e : 15; }
@@ -738,3 +742,5 @@ struct Network {
 };
 
 }
+
+#endif

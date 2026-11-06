@@ -15,6 +15,9 @@
 #include "mlp.h"
 #endif
 #include "ntuple.h"
+#ifdef DUAL_NET
+#include "ntuple2.h"
+#endif
 #include "render.h"
 #include "search.h"
 
@@ -54,6 +57,7 @@ struct Options {
     uint64_t endgame_sum = 0;
     uint64_t deep_sum = 0;
     int   deep_depth = 0;
+    uint64_t net2_sum = 0;
     float deep_cutoff = 0.0f;
     bool  dg_diag = false;
     float cutoff     = 3e-3f;
@@ -85,6 +89,9 @@ struct GameResult {
     uint64_t tt_probes = 0;
     uint64_t tt_hits = 0;
     uint64_t tt_collisions = 0;
+    bool     handoff = false;
+    bool     dumped = false;
+    Board    board = 0;
 };
 
 static std::FILE* g_dump = nullptr;
@@ -148,7 +155,8 @@ static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, i
 }
 
 template <class Eval>
-static GameResult play_game(const Eval& eval, const Options& o, bool watch, long start = -1) {
+static GameResult play_game(const Eval& eval, const Options& o, bool watch, long start = -1,
+                            const GameResult* prev = nullptr, uint64_t until = 0) {
     Search<Eval> search(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats);
     search.cutoff = o.cutoff;
     search.leaf_floor = o.leaf_floor;
@@ -177,13 +185,15 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         diag->dead_value = o.dead_value;
     }
 
-    Board b = start >= 0 ? g_starts[size_t(start) % g_starts.size()] : new_game();
+    Board b = prev ? prev->board : start >= 0 ? g_starts[size_t(start) % g_starts.size()] : new_game();
     GameResult res;
     bool dumped = false;
+    if (prev) { res.score = prev->score; res.moves = prev->moves; dumped = prev->dumped; }
     auto t0 = std::chrono::steady_clock::now();
 
     for (;;) {
         uint64_t sum = tile_sum(b);
+        if (until && sum >= until) { res.handoff = true; res.board = b; break; }
         const bool deep = o.deep_sum && sum >= o.deep_sum;
         const float cut = deep ? o.deep_cutoff : o.cutoff;
         const bool dead = o.dead_set && sum >= o.endgame_sum;
@@ -288,12 +298,39 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
     res.tt_hits = search.tt_hits;
     res.tt_collisions = search.tt_collisions;
 
-    if (o.headless)
+    res.dumped = dumped;
+
+    if (o.headless && !prev && !until)
         std::printf("GAMEOVER %llu %d %d\n", (unsigned long long)res.score,
                     res.max_exponent, res.moves);
 
     return res;
 }
+
+#ifdef DUAL_NET
+struct NTupleEvaluator2 {
+    static constexpr bool score_units = true;
+    const ntuple2::Network* net;
+    float value(Board b) const { return net->value(b); }
+};
+
+template <class A, class B>
+struct DualEval { A a; B b; };
+
+template <class A, class B>
+static GameResult play_game(const DualEval<A, B>& d, const Options& o, bool watch, long start = -1) {
+    GameResult r = play_game(d.a, o, watch, start, nullptr, o.net2_sum);
+    GameResult s = r;
+    if (r.handoff) {
+        s = play_game(d.b, o, watch, start, &r);
+        s.leaves += r.leaves; s.seconds += r.seconds;
+        s.tt_probes += r.tt_probes; s.tt_hits += r.tt_hits; s.tt_collisions += r.tt_collisions;
+    }
+    if (o.headless)
+        std::printf("GAMEOVER %llu %d %d\n", (unsigned long long)s.score, s.max_exponent, s.moves);
+    return s;
+}
+#endif
 
 template <class Eval>
 static void run_bestmove(const Eval& eval, const Options& o) {
@@ -485,6 +522,13 @@ static void dispatch(const Eval& eval, const Options& o, const char* name) {
                      (unsigned long long)g_dg_moves, (unsigned long long)g_dg_disagree);
 }
 
+#ifdef DUAL_NET
+template <class A, class B>
+static void dispatch(const DualEval<A, B>& d, const Options& o, const char* name) {
+    run_games(d, o, name);
+}
+#endif
+
 int main(int argc, char* argv[]) {
     init_tables();
 #ifndef TILE16
@@ -493,7 +537,7 @@ int main(int argc, char* argv[]) {
 
     Options o;
     std::string ntuple_path = "ntuple.bin";
-    std::string mlp_path;
+    std::string mlp_path, net2_path;
     bool force_heuristic = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -508,6 +552,8 @@ int main(int argc, char* argv[]) {
         else if (arg("--tt-stats"))  o.tt_stats = true;
         else if (arg("--cutoff")    && i + 1 < argc) o.cutoff     = float(std::atof(argv[++i]));
         else if (arg("--weights")   && i + 1 < argc) ntuple_path  = argv[++i];
+        else if (arg("--net2")      && i + 1 < argc) net2_path    = argv[++i];
+        else if (arg("--net2-sum")  && i + 1 < argc) o.net2_sum   = std::strtoull(argv[++i], nullptr, 10);
         else if (arg("--mlp")       && i + 1 < argc) mlp_path     = argv[++i];
         else if (arg("--seed")      && i + 1 < argc) { o.seed = std::strtoull(argv[++i], nullptr, 10); o.seeded = true; seed_rng(o.seed); }
         else if (arg("--workers")   && i + 1 < argc) o.workers    = std::atoi(argv[++i]);
@@ -577,6 +623,8 @@ int main(int argc, char* argv[]) {
                 "  --tt-max         also cache max-node values, not only chance nodes (default off)\n"
                 "  --tt-stats       print TT probes/hits/collisions/hit-rate to stderr when done\n"
                 "  --weights FILE   n-tuple weights (default ntuple.bin)\n"
+                "  --net2 FILE      second n-tuple net (DUAL_NET build), used from --net2-sum on\n"
+                "  --net2-sum S     switch to --net2 once the root's tiles sum to S\n"
                 "  --mlp FILE       use the dense MLP from train.py instead\n"
                 "  --heuristic      use the hand-tuned evaluator, no network\n"
                 "  --headless       emit the S/GAMEOVER training protocol\n"
@@ -657,6 +705,21 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
+    if (net2_path.empty() != !o.net2_sum) {
+        std::fprintf(stderr, "solver: --net2 and --net2-sum go together\n");
+        return 1;
+    }
+    if (!net2_path.empty() && (o.bestmove || o.probe || o.bench)) {
+        std::fprintf(stderr, "solver: --net2 only works when playing games\n");
+        return 1;
+    }
+#ifndef DUAL_NET
+    if (!net2_path.empty()) {
+        std::fprintf(stderr, "solver: --net2 needs a -DDUAL_NET build\n");
+        return 1;
+    }
+#endif
+
     static ntuple::Network net;
     std::string err;
 #ifdef NTUPLE_SUM_STAGE
@@ -665,6 +728,19 @@ int main(int argc, char* argv[]) {
 #endif
     if (net.load(ntuple_path, &err)) {
         std::fprintf(stderr, "solver: loaded n-tuple weights from %s\n", ntuple_path.c_str());
+#ifdef DUAL_NET
+        if (!net2_path.empty()) {
+            static ntuple2::Network net2;
+            if (!net2.load(net2_path, &err)) {
+                std::fprintf(stderr, "solver: %s\n", err.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "solver: loaded second net from %s, used from sum %llu\n",
+                         net2_path.c_str(), (unsigned long long)o.net2_sum);
+            dispatch(DualEval<NTupleEvaluator, NTupleEvaluator2>{{&net}, {&net2}}, o, "n-tuple x2");
+            return 0;
+        }
+#endif
         dispatch(NTupleEvaluator{&net}, o, "n-tuple");
     } else {
 #ifdef TILE16
