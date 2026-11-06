@@ -143,6 +143,8 @@ public:
     int   ext_empty  = 0;
     float ext_cut    = 0.0f;
     float apart_pen  = 0.0f;
+    float layout_pen = 0.0f;
+    int   layout_mask = 3;
     bool  use_dead   = false;
     float dead_value = 0.0f;
     uint64_t leaves  = 0;
@@ -180,9 +182,34 @@ public:
 private:
     float leaf(Board b) const {
         if (goal_value != 0.0f && max_exp(b) >= 16) return goal_value;
-        const float pen = apart_pen != 0.0f && top_apart(b) ? apart_pen : 0.0f;
+        float pen = apart_pen != 0.0f && top_apart(b) ? apart_pen : 0.0f;
+        if (layout_pen != 0.0f && layout_bad(b)) pen += layout_pen;
         if (leaf_dg) b = downgrade(b, leaf_dg, leaf_low);
         return std::max(leaf_floor, ev_.value(b)) - pen;
+    }
+
+    bool layout_bad(Board b) const {
+        int e[16], mx = 0, p = 0, nmx = 0;
+        for (int i = 0; i < 16; ++i) {
+            e[i] = tile_at(b, i);
+            if (e[i] > mx) { mx = e[i]; p = i; nmx = 1; } else if (e[i] == mx) ++nmx;
+        }
+        const int r = p >> 2, c = p & 3;
+        const bool row = (r == 0 || r == 3) && (c == 1 || c == 2);
+        const bool col = (c == 0 || c == 3) && (r == 1 || r == 2);
+        if (nmx != 1 || !(row || col)) return false;
+        const int t = row ? 1 : 4, ls = row ? (r ? -4 : 4) : (c ? -1 : 1), b0 = row ? 4 * r : c;
+        int lo[4], hi[4];
+        for (int l = 0; l < 4; ++l) {
+            lo[l] = 99; hi[l] = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int v = e[b0 + l * ls + i * t];
+                lo[l] = std::min(lo[l], v); hi[l] = std::max(hi[l], v);
+            }
+        }
+        const int far = std::max(hi[2], hi[3]);
+        if ((layout_mask & 1) && lo[0] > 0 && lo[0] < std::max(hi[1], far)) return true;
+        return (layout_mask & 2) && lo[1] > 0 && lo[1] < far;
     }
 
     static bool top_apart(Board b) {
