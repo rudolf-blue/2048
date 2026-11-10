@@ -95,6 +95,10 @@ struct GameResult {
 };
 
 static std::FILE* g_dump = nullptr;
+static std::FILE* g_traj = nullptr;
+static int g_traj_every = 4;
+static std::mutex g_traj_mu;
+struct TrajRec { int32_t k, move; float v; uint32_t sum; Board before, after; };
 static std::mutex g_dump_mu;
 static std::vector<Board> g_starts;
 static long g_start_off = 0;
@@ -249,6 +253,11 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
 
         res.score += m.reward;
         ++res.moves;
+        if (g_traj && (res.moves % g_traj_every == 0 || sum >= 65280)) {
+            TrajRec t{int32_t(start), res.moves, eval.value(downgrade(m.board, 15)), uint32_t(sum), b, m.board};
+            std::lock_guard<std::mutex> lk(g_traj_mu);
+            std::fwrite(&t, sizeof(t), 1, g_traj);
+        }
 
         if (o.headless)
             std::printf("S %llx %llu\n", (unsigned long long)m.board, (unsigned long long)res.score);
@@ -564,6 +573,11 @@ int main(int argc, char* argv[]) {
         else if (arg("--probe"))     { o.probe = true; o.quiet = true; }
         else if (arg("--bestmove"))  { o.bestmove = true; o.quiet = true; }
         else if (arg("--greedy"))    o.greedy = true;
+        else if (arg("--dump-traj") && i + 1 < argc) {
+            char f[512] = {};
+            std::sscanf(argv[++i], "%511[^:]:%d", f, &g_traj_every);
+            if (!(g_traj = std::fopen(f, "ab")) || g_traj_every < 1) { std::perror("--dump-traj"); return 1; }
+        }
         else if (arg("--dump")      && i + 1 < argc) { g_dump = std::fopen(argv[++i], "ab"); if (!g_dump) { std::perror("--dump"); return 1; } }
         else if (arg("--dump-every") && i + 1 < argc) o.dump_every = std::max(1, std::atoi(argv[++i]));
         else if (arg("--dump-sum") && i + 1 < argc) o.dump_sum = std::strtoull(argv[++i], nullptr, 10);
