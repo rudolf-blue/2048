@@ -58,6 +58,8 @@ struct Options {
     uint64_t deep_sum = 0;
     int   deep_depth = 0;
     uint64_t net2_sum = 0;
+    uint64_t blend_sum = 0;
+    float    blend_w = 0.5f;
     float deep_cutoff = 0.0f;
     bool  dg_diag = false;
     float cutoff     = 3e-3f;
@@ -327,8 +329,22 @@ template <class A, class B>
 struct DualEval { A a; B b; };
 
 template <class A, class B>
+struct MixEval {
+    static constexpr bool score_units = true;
+    A a; B b; float w;
+    float value(Board x) const { return (1 - w) * a.value(x) + w * b.value(x); }
+};
+
+template <class A, class B>
 static GameResult play_game(const DualEval<A, B>& d, const Options& o, bool watch, long start = -1) {
-    GameResult r = play_game(d.a, o, watch, start, nullptr, o.net2_sum);
+    const bool mix = o.blend_sum && o.blend_sum < o.net2_sum;
+    GameResult r = play_game(d.a, o, watch, start, nullptr, mix ? o.blend_sum : o.net2_sum);
+    if (mix && r.handoff) {
+        GameResult m = play_game(MixEval<A, B>{d.a, d.b, o.blend_w}, o, watch, start, &r, o.net2_sum);
+        m.leaves += r.leaves; m.seconds += r.seconds;
+        m.tt_probes += r.tt_probes; m.tt_hits += r.tt_hits; m.tt_collisions += r.tt_collisions;
+        r = m;
+    }
     GameResult s = r;
     if (r.handoff) {
         s = play_game(d.b, o, watch, start, &r);
@@ -563,6 +579,11 @@ int main(int argc, char* argv[]) {
         else if (arg("--weights")   && i + 1 < argc) ntuple_path  = argv[++i];
         else if (arg("--net2")      && i + 1 < argc) net2_path    = argv[++i];
         else if (arg("--net2-sum")  && i + 1 < argc) o.net2_sum   = std::strtoull(argv[++i], nullptr, 10);
+        else if (arg("--blend")     && i + 1 < argc) {
+            unsigned long long bs = 0; float bw = 0.5f;
+            std::sscanf(argv[++i], "%llu:%f", &bs, &bw);
+            o.blend_sum = bs; o.blend_w = bw;
+        }
         else if (arg("--mlp")       && i + 1 < argc) mlp_path     = argv[++i];
         else if (arg("--seed")      && i + 1 < argc) { o.seed = std::strtoull(argv[++i], nullptr, 10); o.seeded = true; seed_rng(o.seed); }
         else if (arg("--workers")   && i + 1 < argc) o.workers    = std::atoi(argv[++i]);
@@ -639,6 +660,7 @@ int main(int argc, char* argv[]) {
                 "  --weights FILE   n-tuple weights (default ntuple.bin)\n"
                 "  --net2 FILE      second n-tuple net (DUAL_NET build), used from --net2-sum on\n"
                 "  --net2-sum S     switch to --net2 once the root's tiles sum to S\n"
+                "  --blend S:W      from sum S to --net2-sum, leaves mix the nets, W on --net2\n"
                 "  --mlp FILE       use the dense MLP from train.py instead\n"
                 "  --heuristic      use the hand-tuned evaluator, no network\n"
                 "  --headless       emit the S/GAMEOVER training protocol\n"
