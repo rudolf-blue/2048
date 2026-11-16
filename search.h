@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "board_cfg.h"
@@ -128,10 +130,17 @@ template <class Eval>
 class Search {
 public:
     Search(const Eval& eval, int tt_bits, int tt_ways = 1, bool tt_keep = false,
-           bool tt_max = false, bool tt_stats = false)
+           bool tt_max = false, bool tt_stats = false, Search* from = nullptr)
         : ev_(eval), mask_((size_t(1) << tt_bits) - 1), ways_(tt_ways),
           keep_(tt_keep), tt_max_(tt_max), count_stats_(tt_stats) {
-        tt_.assign((mask_ + 1) * size_t(ways_), Entry{});
+        if (from) {
+            if (!from->locks_) from->locks_.reset(new Lock[kLocks]);
+            from->lk_ = lk_ = from->locks_.get();
+            tt_ = from->tt_;
+        } else {
+            own_.assign((mask_ + 1) * size_t(ways_), Entry{});
+            tt_ = own_.data();
+        }
     }
 
     int   depth      = 3;
@@ -156,6 +165,7 @@ public:
 
     void  begin() { new_search(); }
     float max_value(Board b, int depth, float cprob) { return max_node(b, depth, cprob); }
+    float chance_value(Board b, int depth, float cprob) { return expect(b, depth, cprob); }
 
     int best_move(Board b) {
         float out[4];
@@ -243,7 +253,20 @@ private:
     const Eval& ev_;
     size_t mask_;
     int ways_;
-    std::vector<Entry> tt_;
+    std::vector<Entry> own_;
+    Entry* tt_ = nullptr;
+    static constexpr size_t kLocks = 4096;
+    struct alignas(64) Lock { std::atomic<uint8_t> f{0}; };
+    std::unique_ptr<Lock[]> locks_;
+    Lock* lk_ = nullptr;
+    struct Guard {
+        std::atomic<uint8_t>* f;
+        Guard(Lock* l, size_t bucket, int ways) : f(l ? &l[(bucket / ways) & (kLocks - 1)].f : nullptr) {
+            while (f && f->exchange(1, std::memory_order_acquire)) while (f->load(std::memory_order_relaxed)) {}
+        }
+        void unlock() { if (f) f->store(0, std::memory_order_release); f = nullptr; }
+        ~Guard() { unlock(); }
+    };
     uint16_t stamp_ = 0;
     bool keep_;
     bool tt_max_;
@@ -255,7 +278,7 @@ private:
             return;
         }
         if (++stamp_ == 0) {
-            std::fill(tt_.begin(), tt_.end(), Entry{});
+            std::fill(own_.begin(), own_.end(), Entry{});
             stamp_ = 1;
         }
     }
@@ -282,6 +305,8 @@ private:
         if (count_stats_) ++tt_probes;
         size_t bucket = (hash(b) & mask_) * size_t(ways_);
         Entry* target = nullptr;
+        if (lk_) __builtin_prefetch(&tt_[bucket]);
+        Guard g(lk_, bucket, ways_);
 
         if (ways_ == 1) {
             Entry& e = tt_[bucket];
@@ -316,6 +341,7 @@ private:
             if (count_stats_ && target == shallow) ++tt_collisions;
         }
 
+        g.unlock();
         ++visits;
         Board em = empty_mask(b);
         int empties = board_popcount(em);
@@ -333,6 +359,7 @@ private:
         }
         float value = total / float(empties);
 
+        Guard w(lk_, bucket, ways_);
         target->board  = b;
         target->value  = value;
         target->stamp  = stamp_;
@@ -342,6 +369,7 @@ private:
     }
 
     void store_max_entry(size_t bucket, Board b, int depth, float value) {
+        Guard g(lk_, bucket, ways_);
         if (ways_ == 1) {
             Entry& e = tt_[bucket];
             if (count_stats_ && e.stamp == stamp_ && (e.board != b || !e.is_max))
@@ -373,6 +401,8 @@ private:
         if (tt_max_) {
             if (count_stats_) ++tt_probes;
             bucket = (hash(b ^ kMaxNodeSalt) & mask_) * size_t(ways_);
+            if (lk_) __builtin_prefetch(&tt_[bucket]);
+            Guard g(lk_, bucket, ways_);
             if (ways_ == 1) {
                 Entry& e = tt_[bucket];
                 if (e.board == b && e.stamp == stamp_ && e.is_max && e.depth >= depth) {

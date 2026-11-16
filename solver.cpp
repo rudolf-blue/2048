@@ -121,7 +121,9 @@ static uint64_t splitmix64(uint64_t x) {
 
 template <class Eval>
 static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, int depth) {
-    struct Task { int dir; Board child; float w, p; };
+    struct Kid { int dir; Board c; float w, p; int t0, t1; };
+    struct Task { Board b; float p, rew; };
+    std::vector<Kid> kids;
     std::vector<Task> tasks;
     float rew[4] = {0, 0, 0, 0};
     int   n[4] = {0, 0, 0, 0};
@@ -131,24 +133,49 @@ static int split_best(std::vector<std::unique_ptr<Search<Eval>>>& ss, Board b, i
         rew[dir] = float(m.reward);
         Board em = empty_mask(m.board);
         n[dir] = board_popcount(em);
+        float share = 1.0f / float(n[dir]);
         for (; em; em &= em - 1) {
             int shift = board_ctz(em);
-            tasks.push_back({dir, m.board | (Board(1) << shift), 0.9f, 0.9f / float(n[dir])});
-            tasks.push_back({dir, m.board | (Board(2) << shift), 0.1f, 0.1f / float(n[dir])});
+            kids.push_back({dir, m.board | (Board(1) << shift), 0.9f, share * 0.9f, 0, 0});
+            kids.push_back({dir, m.board | (Board(2) << shift), 0.1f, share * 0.1f, 0, 0});
         }
     }
-    if (tasks.empty()) return -1;
+    if (kids.empty()) return -1;
+    const bool fine = ss.size() > 1 && depth >= 2 && kids.size() < 4 * ss.size();
+    for (auto& k : kids) {
+        k.t0 = int(tasks.size());
+        if (!fine) { tasks.push_back({k.c, k.p, 0.0f}); k.t1 = k.t0 + 1; continue; }
+        for (int d2 = 0; d2 < 4; ++d2) {
+            MoveOut m = apply_move(d2, k.c);
+            if (m.moved) tasks.push_back({m.board, k.p, float(m.reward)});
+        }
+        k.t1 = int(tasks.size());
+    }
+    std::vector<int> ord(tasks.size());
+    for (size_t i = 0; i < ord.size(); ++i) ord[i] = int(i);
+    std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return tasks[x].p > tasks[y].p; });
     std::vector<float> val(tasks.size());
     std::atomic<size_t> next{0};
     auto work = [&](Search<Eval>* s) {
-        for (size_t i; (i = next++) < tasks.size();) val[i] = s->max_value(tasks[i].child, depth - 1, tasks[i].p);
+        for (size_t i; (i = next++) < ord.size();) {
+            const Task& t = tasks[ord[i]];
+            val[ord[i]] = fine ? s->chance_value(t.b, depth - 1, t.p) : s->max_value(t.b, depth - 1, t.p);
+        }
     };
     std::vector<std::thread> th;
     for (size_t k = 1; k < ss.size(); ++k) th.emplace_back(work, ss[k].get());
     work(ss[0].get());
     for (auto& t : th) t.join();
     float total[4] = {0, 0, 0, 0};
-    for (size_t i = 0; i < tasks.size(); ++i) total[tasks[i].dir] += tasks[i].w * val[i];
+    for (auto& k : kids) {
+        float v = val[k.t0];
+        if (fine) {
+            v = -1e30f;
+            for (int i = k.t0; i < k.t1; ++i) v = std::max(v, val[i] + (Eval::score_units ? tasks[i].rew : 0.0f));
+            if (v == -1e30f) v = ss[0]->use_dead ? ss[0]->dead_value : 0.0f;
+        }
+        total[k.dir] += k.w * v;
+    }
     int best = -1;
     float best_val = -1e30f;
     for (int dir = 0; dir < 4; ++dir) {
@@ -173,8 +200,11 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
     search.dead_value = o.dead_value;
     const bool split = o.search_threads > 1 || o.move_ms > 0;
     std::vector<std::unique_ptr<Search<Eval>>> ss;
+    int sbits = o.tt_bits;
+    for (int n = o.search_threads; n > 1; n >>= 1) ++sbits;
     for (int k = 0; split && k < o.search_threads; ++k) {
-        ss.push_back(std::make_unique<Search<Eval>>(eval, o.tt_bits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats));
+        ss.push_back(std::make_unique<Search<Eval>>(eval, sbits, o.tt_ways, o.tt_keep, o.tt_max, o.tt_stats,
+                                                    k ? ss[0].get() : nullptr));
         ss.back()->cutoff = o.cutoff;
         ss.back()->leaf_floor = o.leaf_floor;
         ss.back()->leaf_dg = o.downgrade_leaf;
