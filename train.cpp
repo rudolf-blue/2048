@@ -413,7 +413,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 if (nxt.dir < 0) {
-                    if (!restarted) stats.record(score, moves, max_exp(next_state));
+                    if (!restarted || restart_p >= 1.0f) stats.record(score, moves, max_exp(next_state));
                     break;
                 }
                 if (restart_p > 0.0f && file_pool.empty() && (prand() & 63) == 0 && ntuple::stage_of(next_state) >= restart_stage) {
