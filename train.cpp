@@ -18,13 +18,16 @@ struct BestMove {
     float    value  = 0.0f;
 };
 
+static int g_dg = 0;
+static Board dg(Board b) { return g_dg ? downgrade(b, g_dg) : b; }
+
 static BestMove greedy(const ntuple::Network& net, Board b) {
     BestMove best;
     float best_value = -1e30f;
     for (int dir = 0; dir < 4; ++dir) {
         MoveOut m = apply_move(dir, b);
         if (!m.moved) continue;
-        float v = float(m.reward) + net.value(m.board);
+        float v = float(m.reward) + net.value(dg(m.board));
         if (v > best_value) {
             best_value = v;
             best = {dir, m.reward, m.board, v};
@@ -180,6 +183,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--lambda-len") && i + 1 < argc) lambda_len = std::max(1, std::atoi(argv[++i]));
         else if (arg("--eps") && i + 1 < argc) eps = float(std::atof(argv[++i]));
         else if (arg("--act-downgrade") && i + 1 < argc) act_dg = std::atoi(argv[++i]);
+        else if (arg("--train-dg") && i + 1 < argc) g_dg = std::atoi(argv[++i]);
         else if (arg("--alpha-final") && i + 1 < argc) alpha_final = float(std::atof(argv[++i]));
         else if (arg("--anneal-hours") && i + 1 < argc) anneal_hours = std::atof(argv[++i]);
         else if (arg("--train-stage") && i + 1 < argc) train_stage = std::atoi(argv[++i]);
@@ -222,6 +226,7 @@ int main(int argc, char* argv[]) {
                 "  --eps P          play a random move with probability P (target stays greedy)\n"
                 "  --act-downgrade E  once the largest tile is 2^E, pick moves as solver --downgrade\n"
                 "                   does; the update and target stay on the real board\n"
+                "  --train-dg E     value and train on afterstates downgraded at 2^E (solver --downgrade-leaf)\n"
                 "  --alpha-final F  anneal alpha linearly to F over --anneal-hours H\n"
                 "  --train-stage K  update only stage K (self-play still plays every stage);\n"
                 "                   accumulators are kept for K alone, in FILE.tc.sK\n", argv[0]);
@@ -399,10 +404,10 @@ int main(int argc, char* argv[]) {
                 BestMove nxt = greedy(net, next_state);
                 float target = (nxt.dir < 0) ? -terminal_penalty : nxt.value;
                 if (lambda == 0.0f) {
-                    net.update_toward(cur.after, target, a);
+                    net.update_toward(dg(cur.after), target, a);
                 } else {
                     float r = nxt.dir < 0 ? 0.0f : float(nxt.reward);
-                    trace.push_back({cur.after, r, target - r});
+                    trace.push_back({dg(cur.after), r, target - r});
                     if (nxt.dir < 0) while (!trace.empty()) lambda_update();
                     else if (int(trace.size()) >= lambda_len) lambda_update();
                 }
