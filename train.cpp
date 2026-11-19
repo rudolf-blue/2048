@@ -142,6 +142,8 @@ int main(int argc, char* argv[]) {
     float    restart_p = 0.0f;
     int      restart_stage = 4;
     std::string restart_file;
+    std::string replay_file;
+    int      replay_passes = 1;
     float    lambda = 0.0f;
     int      lambda_len = 10;
     float    eps = 0.0f;
@@ -179,6 +181,11 @@ int main(int argc, char* argv[]) {
         else if (arg("--restart") && i + 1 < argc) restart_p = float(std::atof(argv[++i]));
         else if (arg("--restart-stage") && i + 1 < argc) restart_stage = std::atoi(argv[++i]);
         else if (arg("--restart-file") && i + 1 < argc) restart_file = argv[++i];
+        else if (arg("--replay") && i + 1 < argc) {
+            std::string v = argv[++i]; size_t c = v.rfind(':');
+            if (c != std::string::npos) { replay_passes = std::atoi(v.c_str() + c + 1); v.resize(c); }
+            replay_file = v;
+        }
         else if (arg("--lambda") && i + 1 < argc) lambda = float(std::atof(argv[++i]));
         else if (arg("--lambda-len") && i + 1 < argc) lambda_len = std::max(1, std::atoi(argv[++i]));
         else if (arg("--eps") && i + 1 < argc) eps = float(std::atof(argv[++i]));
@@ -221,6 +228,7 @@ int main(int argc, char* argv[]) {
                 "                   --restart-stage K or later (default 4); only fresh games\n"
                 "                   go into the reported mean\n"
                 "  --restart-file F draw restarts from boards in F (solver --dump) instead\n"
+                "  --replay F:N     N TD passes over solver --dump-traj games (every move), then save\n"
                 "  --lambda L       TD(L) targets over the last --lambda-len N afterstates\n"
                 "                   (default 10), updated N moves late\n"
                 "  --eps P          play a random move with probability P (target stays greedy)\n"
@@ -344,6 +352,42 @@ int main(int argc, char* argv[]) {
         return z ^ (z >> 31);
     };
     uint64_t base_seed = have_seed ? cli_seed : uint64_t(std::random_device{}());
+
+    if (!replay_file.empty()) {
+        struct Rec { int32_t k, move; float v; uint32_t sum; Board before, after; };
+        std::vector<Rec> rs;
+        if (std::FILE* f = std::fopen(replay_file.c_str(), "rb")) {
+            Rec r;
+            while (std::fread(&r, sizeof(r), 1, f) == 1) rs.push_back(r);
+            std::fclose(f);
+        }
+        if (rs.empty()) { std::fprintf(stderr, "train: no records in %s\n", replay_file.c_str()); return 1; }
+        std::sort(rs.begin(), rs.end(), [](const Rec& x, const Rec& y) { return x.k != y.k ? x.k < y.k : x.move < y.move; });
+        std::vector<float> rew(rs.size(), 0.0f);
+        for (size_t i = 0; i < rs.size(); ++i)
+            for (int d = 0; d < 4; ++d) {
+                MoveOut m = apply_move(d, rs[i].before);
+                if (m.moved && m.board == rs[i].after) { rew[i] = float(m.reward); break; }
+            }
+        std::printf("replay         %zu records from %s, %d passes\n", rs.size(), replay_file.c_str(), replay_passes);
+        net.frozen.store(false);
+        for (int p = 0; p < replay_passes; ++p) {
+            double err = 0, val = 0; size_t n = 0;
+            for (size_t i = rs.size(); i-- > 0;) {
+                const bool next = i + 1 < rs.size() && rs[i + 1].k == rs[i].k;
+                if (next && rs[i + 1].move != rs[i].move + 1) continue;
+                float t = next ? rew[i + 1] + net.value(dg(rs[i + 1].after)) : 0.0f;
+                Board a = dg(rs[i].after);
+                float v = net.value(a);
+                err += std::fabs(t - v); val += v; ++n;
+                net.update_toward(a, t, alpha);
+            }
+            std::printf("pass %d         mean |td| %.1f   mean V %.1f   over %zu\n", p + 1, err / double(n), val / double(n), n);
+            std::fflush(stdout);
+        }
+        net.save(out_path);
+        return 0;
+    }
 
     std::vector<Board> file_pool;
     if (!restart_file.empty()) {
