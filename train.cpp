@@ -10,6 +10,7 @@
 
 #include "board_cfg.h"
 #include "ntuple.h"
+#include "search.h"
 
 struct BestMove {
     int      dir    = -1;
@@ -144,6 +145,7 @@ int main(int argc, char* argv[]) {
     std::string restart_file;
     std::string replay_file;
     int      replay_passes = 1;
+    int      search_depth = 0;
     float    lambda = 0.0f;
     int      lambda_len = 10;
     float    eps = 0.0f;
@@ -191,6 +193,7 @@ int main(int argc, char* argv[]) {
         else if (arg("--eps") && i + 1 < argc) eps = float(std::atof(argv[++i]));
         else if (arg("--act-downgrade") && i + 1 < argc) act_dg = std::atoi(argv[++i]);
         else if (arg("--train-dg") && i + 1 < argc) g_dg = std::atoi(argv[++i]);
+        else if (arg("--search-depth") && i + 1 < argc) search_depth = std::atoi(argv[++i]);
         else if (arg("--alpha-final") && i + 1 < argc) alpha_final = float(std::atof(argv[++i]));
         else if (arg("--anneal-hours") && i + 1 < argc) anneal_hours = std::atof(argv[++i]);
         else if (arg("--train-stage") && i + 1 < argc) train_stage = std::atoi(argv[++i]);
@@ -235,6 +238,7 @@ int main(int argc, char* argv[]) {
                 "  --act-downgrade E  once the largest tile is 2^E, pick moves as solver --downgrade\n"
                 "                   does; the update and target stay on the real board\n"
                 "  --train-dg E     value and train on afterstates downgraded at 2^E (solver --downgrade-leaf)\n"
+                "  --search-depth D pick moves and TD targets by solver expectimax at depth D, not 1 ply\n"
                 "  --alpha-final F  anneal alpha linearly to F over --anneal-hours H\n"
                 "  --train-stage K  update only stage K (self-play still plays every stage);\n"
                 "                   accumulators are kept for K alone, in FILE.tc.sK\n", argv[0]);
@@ -403,6 +407,17 @@ int main(int argc, char* argv[]) {
         std::vector<Board> pool;
         uint64_t pr = splitmix64(base_seed ^ (0xA24BAED4963EE407ULL * uint64_t(id + 1)));
         auto prand = [&pr]() { pr ^= pr << 13; pr ^= pr >> 7; pr ^= pr << 17; return pr; };
+        NTupleEvaluator ev{&net};
+        std::unique_ptr<Search<NTupleEvaluator>> sr;
+        if (search_depth > 0) { sr = std::make_unique<Search<NTupleEvaluator>>(ev, 14); sr->depth = search_depth; sr->leaf_dg = g_dg; }
+        auto pick = [&](Board b) -> BestMove {
+            if (!sr) return greedy(net, b);
+            float out[4]; bool legal[4];
+            int d = sr->best_move_values(b, out, legal);
+            if (d < 0) return {};
+            MoveOut m = apply_move(d, b);
+            return {d, m.reward, m.board, float(m.reward) + net.value(dg(m.board))};
+        };
         struct Step { Board after; float r, v; };
         std::vector<Step> trace;
         float a = alpha;
@@ -432,7 +447,7 @@ int main(int argc, char* argv[]) {
             uint64_t score = 0;
             int moves = 0;
 
-            BestMove cur = greedy(net, s);
+            BestMove cur = pick(s);
             if (cur.dir < 0) {
                 std::fprintf(stderr, "\ntrain: no legal move on a fresh board, the "
                                      "evaluator has gone non-finite; stopping\n");
@@ -445,7 +460,7 @@ int main(int argc, char* argv[]) {
                 ++moves;
                 Board next_state = spawn_tile(cur.after);
 
-                BestMove nxt = greedy(net, next_state);
+                BestMove nxt = pick(next_state);
                 float target = (nxt.dir < 0) ? -terminal_penalty : nxt.value;
                 if (lambda == 0.0f) {
                     net.update_toward(dg(cur.after), target, a);
