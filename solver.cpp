@@ -20,6 +20,9 @@
 #endif
 #include "render.h"
 #include "search.h"
+#ifdef TILE16
+#include "etable.h"
+#endif
 
 struct Options {
     int   games      = 1;
@@ -106,6 +109,11 @@ static std::mutex g_dump_mu;
 static std::vector<Board> g_starts;
 static long g_start_off = 0;
 static std::atomic<uint64_t> g_dg_moves{0}, g_dg_disagree{0};
+#ifdef TILE16
+struct ETab { ETable t; double tau; uint64_t min; };
+static std::vector<std::unique_ptr<ETab>> g_et;
+static std::atomic<uint64_t> g_et_moves{0}, g_et_fall{0};
+#endif
 
 static uint64_t tile_sum(Board b) {
     uint64_t t = 0;
@@ -246,8 +254,19 @@ static GameResult play_game(const Eval& eval, const Options& o, bool watch, long
         }
         const bool dg = o.downgrade && (!o.dg_max_sum || sum < o.dg_max_sum);
         Board root = dg ? downgrade(b, o.downgrade) : b;
-        int dir;
-        if (!split) {
+        int dir = -1;
+#ifdef TILE16
+        double ep[4];
+        for (auto& e : g_et) {
+            if (sum < e->min || !e->t.lookup(b, ep)) continue;
+            int d = 0;
+            for (int k = 1; k < 4; ++k) if (ep[k] > ep[d]) d = k;
+            if (ep[d] >= e->tau && ep[d] > 0) { dir = d; ++g_et_moves; } else ++g_et_fall;
+            break;
+        }
+#endif
+        if (dir >= 0) {
+        } else if (!split) {
             dir = search.best_move(root);
         } else {
             for (auto& s : ss) s->begin();
@@ -665,6 +684,23 @@ int main(int argc, char* argv[]) {
             o.deep_sum = s;
         }
         else if (arg("--dg-diag")) o.dg_diag = true;
+#ifdef TILE16
+        else if (arg("--etable") && i + 1 < argc) {
+            std::string a = argv[++i];
+            size_t c = a.find(':');
+            unsigned long long ms = 0;
+            auto e = std::make_unique<ETab>();
+            if (c == std::string::npos || std::sscanf(a.c_str() + c + 1, "%lf:%llu", &e->tau, &ms) < 1
+                || !e->t.load(a.substr(0, c).c_str())) {
+                std::fprintf(stderr, "--etable: bad FILE:TAU[:MINSUM] or table %s\n", a.c_str());
+                return 1;
+            }
+            e->min = ms;
+            if (g_et.empty()) std::atexit([] { std::fprintf(stderr, "etable moves %llu fallback %llu\n",
+                                          (unsigned long long)g_et_moves, (unsigned long long)g_et_fall); });
+            g_et.push_back(std::move(e));
+        }
+#endif
         else if (arg("--start-file") && i + 1 < argc) {
             std::FILE* f = std::fopen(argv[++i], "rb");
             if (!f) { std::perror("--start-file"); return 1; }
@@ -723,6 +759,7 @@ int main(int argc, char* argv[]) {
                 "  --dead-value V   value a dead node at V instead of 0\n"
                 "  --endgame-sum S  only use --dead-value once the root's tiles sum to S\n"
                 "  --deep-sum S:D:C once the root sums to S, search at depth D with cutoff C\n"
+                "  --etable F:T[:S] TILE16: from sum S, play the endgame table's move when its P >= T\n"
                 "  --dg-diag        with --downgrade, count moves (max tile 2^15+) where\n"
                 "                   --downgrade-leaf would move differently, to stderr\n"
                 "  --seed N         seed the tile-spawn RNG\n", argv[0]);
