@@ -28,10 +28,11 @@ static int play(const ETable& t, Board b) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: etable build OUT --g G --smax S --fixed \"r,c=exp;...\" --goal r,c [--threads N]\n"
+    if (argc < 3) { fprintf(stderr, "usage: etable build OUT --g G --smax S --fixed \"r,c=exp;...\" --goal r,c [--ranked] [--threads N]\n"
                                    "       etable probe TABLE BOARDS.bin\n       etable play TABLE BOARDS.bin [--n N] [--seed S] [--threads N]\n"); return 1; }
     std::string cmd = argv[1];
     int g = 0, smax = 0, goal = -1, threads = int(std::thread::hardware_concurrency()), n = 10000;
+    bool rk = false;
     uint64_t seed = 1;
     std::vector<std::pair<int, int>> fx;
     std::vector<const char*> pos;
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
         if      (arg("--g"))       g = atoi(argv[++i]);
         else if (arg("--smax"))    smax = atoi(argv[++i]);
         else if (arg("--threads")) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ranked") == 0) rk = true;
         else if (arg("--n"))       n = atoi(argv[++i]);
         else if (arg("--seed"))    seed = strtoull(argv[++i], nullptr, 10);
         else if (arg("--goal"))    { int r, c; sscanf(argv[++i], "%d,%d", &r, &c); goal = 4 * r + c; }
@@ -58,7 +60,7 @@ int main(int argc, char** argv) {
         bool gok = false;
         for (auto& f : fx) gok |= f.first == goal && f.second == g;
         if (pos.size() != 1 || g < 1 || smax < 2 || !gok) { fprintf(stderr, "build: need OUT, --g, --smax, --fixed with the goal cell = g\n"); return 1; }
-        ETable t; t.setup(g, smax, goal, fx);
+        ETable t; t.setup(g, smax, goal, fx, rk);
         fprintf(stderr, "g %d smax %d free %d slots %llu (%.2f GB) threads %d\n", g, smax, t.nfree, (unsigned long long)t.n, t.n * 2 / 1e9, threads);
         auto t0 = std::chrono::steady_clock::now();
         t.build(threads);

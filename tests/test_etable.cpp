@@ -12,6 +12,48 @@ static Board put(Board b, std::vector<std::pair<int, int>> cells) {
     return b;
 }
 
+static void ranked_vs_dense(const char* name, int g, int smax, int goal, std::vector<std::pair<int, int>> fx, int nrand) {
+    ETable d, r;
+    d.setup(g, smax, goal, fx); r.setup(g, smax, goal, fx, true);
+    d.build(4); r.build(4);
+    uint64_t valid = 0, bad = 0;
+    std::vector<bool> seen(r.n, false);
+    for (uint64_t k = 0; k < d.n; ++k) {
+        Board b = d.base;
+        uint64_t q = k; int s = 0;
+        for (int i = 0; i < d.nfree; ++i, q /= g + 1) { b = with_tile(b, d.free_[i], int(q % (g + 1))); s += tile_value(int(q % (g + 1))); }
+        if (s > smax) continue;
+        uint64_t ix, jx; int s2;
+        ++valid;
+        if (!r.index(b, jx, s2) || s2 != s || jx >= r.n || seen[jx]) { ++bad; continue; }
+        seen[jx] = true;
+        d.index(b, ix, s2);
+        bad += d.v[ix] != r.v[jx];
+    }
+    std::mt19937_64 rg(7);
+    uint64_t looked = 0;
+    for (int it = 0; it < nrand; ++it) {
+        Board b = d.base;
+        int mx = g + (rg() % 4 == 0);
+        for (int i = 0; i < d.nfree; ++i) if (rg() % 3) b = with_tile(b, d.free_[i], int(rg() % (mx + 1)));
+        b = ETable::sym(b, int(rg() % 8));
+        double p[4], q[4]; int o[4], o2[4];
+        bool a = d.lookup(b, p, o), c = r.lookup(b, q, o2);
+        bool same = a == c;
+        for (int k = 0; same && a && k < 4; ++k) same = p[k] == q[k] && o[k] == o2[k];
+        bad += !same; looked += a;
+    }
+    const char* path = "etable_test.et";
+    ETable l, l2;
+    bool io = r.save(path) && l.load(path) && l.rk && l.n == r.n && !memcmp(l.v, r.v, r.n * 2);
+    bool dio = d.save(path) && l2.load(path) && !l2.rk && l2.n == d.n && !memcmp(l2.v, d.v, d.n * 2);
+    remove(path);
+    bool ok = !bad && valid == r.n && io && dio && looked > 0;
+    printf("  %-10s dense %llu ranked %llu slots, %llu valid, %llu mismatches, %llu/%d lookups matched, save/load %s  %s\n", name,
+           (unsigned long long)d.n, (unsigned long long)r.n, (unsigned long long)valid, (unsigned long long)bad, (unsigned long long)looked, nrand, io && dio ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    fails += !ok;
+}
+
 int main() {
     init_tables();
     puts("minitable README example (3x3 block fixed, goal 64 at cell 10)");
@@ -106,6 +148,10 @@ int main() {
         printf("  play %d: success %.4f +- %.4f vs mean P %.4f  %s\n", n, w, se, mp, ok ? "ok" : "FAIL");
         fails += !ok;
     }
+    puts("ranked index vs dense");
+    ranked_vs_dense("T(3)", 3, 80, 6, {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {6, 3}, {7, 4}}, 20000);
+    ranked_vs_dense("U(4)", 4, 16, 7, {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {7, 4}}, 20000);
+    ranked_vs_dense("U(3)", 3, 8, 7, {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {7, 3}}, 20000);
     printf(fails ? "etable: %d FAILED\n" : "etable: all ok\n", fails);
     return fails != 0;
 }

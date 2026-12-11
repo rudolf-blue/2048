@@ -20,14 +20,18 @@ struct ETable {
     bool fixed[16] = {};
     Board base = 0;
     uint64_t n = 0, pw[17];
+    bool rk = false;
+    int h = 0;
+    std::vector<uint32_t> pos_lo;
+    std::vector<uint64_t> off_hi;
     uint16_t* v = nullptr;
     size_t maplen = 0;
     void* map = nullptr;
 
     struct Hdr { char magic[8]; int32_t g, smax, goal, nfix; int8_t cell[16], exp[16]; uint64_t n, sum; };
 
-    void setup(int g_, int smax_, int goal_, const std::vector<std::pair<int, int>>& fx) {
-        g = g_; smax = smax_; goal = goal_; nfix = int(fx.size()); nfree = 0; base = 0;
+    void setup(int g_, int smax_, int goal_, const std::vector<std::pair<int, int>>& fx, bool rk_ = false) {
+        rk = rk_; g = g_; smax = smax_; goal = goal_; nfix = int(fx.size()); nfree = 0; base = 0;
         memset(fixed, 0, sizeof fixed);
         for (int k = 0; k < nfix; ++k) {
             fcell[k] = fx[k].first; fexp[k] = fx[k].second;
@@ -36,12 +40,50 @@ struct ETable {
         for (int i = 0; i < 16; ++i) if (!fixed[i]) free_[nfree++] = i;
         pw[0] = 1;
         for (int i = 0; i < nfree; ++i) pw[i + 1] = pw[i] * uint64_t(g + 1);
-        n = pw[nfree];
+        n = pw[nfree]; h = nfree / 2;
+        if (rk) rank_setup();
         init_tables();
+    }
+
+    int dsum(uint64_t k, int cnt) const {
+        int s = 0;
+        for (int i = 0; i < cnt; ++i, k /= g + 1) s += tile_value(int(k % (g + 1)));
+        return s;
+    }
+
+    void rank_setup() {
+        uint64_t nl = pw[h], nh = pw[nfree - h];
+        std::vector<int> ls(nl), ord(nl);
+        for (uint64_t k = 0; k < nl; ++k) { ls[k] = dsum(k, h); ord[k] = int(k); }
+        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return ls[a] < ls[b]; });
+        pos_lo.assign(nl, 0);
+        for (uint64_t j = 0; j < nl; ++j) pos_lo[ord[j]] = uint32_t(j);
+        std::vector<uint64_t> pre(smax / 2 + 1, 0);
+        for (uint64_t k = 0; k < nl; ++k) if (ls[k] <= smax) pre[ls[k] / 2]++;
+        for (size_t s = 1; s < pre.size(); ++s) pre[s] += pre[s - 1];
+        off_hi.assign(nh, 0);
+        uint64_t run = 0;
+        for (uint64_t k = 0; k < nh; ++k) {
+            int s = dsum(k, nfree - h);
+            off_hi[k] = run;
+            if (s <= smax) run += pre[smax / 2 - s / 2];
+        }
+        n = run;
     }
 
     bool index(Board b, uint64_t& ix, int& sum) const {
         ix = 0; sum = 0;
+        if (rk) {
+            uint64_t lo = 0, hi = 0;
+            for (int i = 0; i < nfree; ++i) {
+                int e = tile_at(b, free_[i]);
+                if (e > g) return false;
+                if (i < h) lo += uint64_t(e) * pw[i]; else hi += uint64_t(e) * pw[i - h];
+                sum += tile_value(e);
+            }
+            if (sum <= smax) ix = off_hi[hi] + pos_lo[lo];
+            return true;
+        }
         for (int i = 0; i < nfree; ++i) {
             int e = tile_at(b, free_[i]);
             if (e > g) return false;
@@ -90,7 +132,7 @@ struct ETable {
         v = (uint16_t*)mmap(nullptr, n * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (v == MAP_FAILED) { perror("mmap"); exit(1); }
         map = v; maplen = n * 2;
-        int h = nfree / 2, B = smax / 2 + 1;
+        int B = smax / 2 + 1;
         struct Half { uint64_t ix; Board b; int s; };
         std::vector<std::vector<Half>> lo(B), hi(B);
         auto fill = [&](std::vector<std::vector<Half>>& out, int from, int cnt) {
@@ -102,7 +144,8 @@ struct ETable {
                     int e = int(r % (g + 1));
                     s += tile_value(e); b = with_tile(b, free_[from + i], e);
                 }
-                if (s <= smax) out[s / 2].push_back({k * pw[from], b, s / 2});
+                uint64_t ix = !rk ? k * pw[from] : from ? off_hi[k] : pos_lo[k];
+                if (s <= smax) out[s / 2].push_back({ix, b, s / 2});
             }
         };
         fill(lo, 0, h); fill(hi, h, nfree - h);
@@ -132,7 +175,7 @@ struct ETable {
 
     bool save(const char* path) const {
         Hdr hd = {};
-        memcpy(hd.magic, "ETABLE1", 8);
+        memcpy(hd.magic, rk ? "ETABLE2" : "ETABLE1", 8);
         hd.g = g; hd.smax = smax; hd.goal = goal; hd.nfix = nfix; hd.n = n; hd.sum = checksum();
         for (int k = 0; k < nfix; ++k) { hd.cell[k] = int8_t(fcell[k]); hd.exp[k] = int8_t(fexp[k]); }
         FILE* f = fopen(path, "wb");
@@ -147,10 +190,10 @@ struct ETable {
         if (fd < 0) return false;
         struct stat st; fstat(fd, &st);
         Hdr hd;
-        if (pread(fd, &hd, sizeof hd, 0) != sizeof hd || memcmp(hd.magic, "ETABLE1", 8)) { close(fd); return false; }
+        if (pread(fd, &hd, sizeof hd, 0) != sizeof hd || (memcmp(hd.magic, "ETABLE1", 8) && memcmp(hd.magic, "ETABLE2", 8))) { close(fd); return false; }
         std::vector<std::pair<int, int>> fx;
         for (int k = 0; k < hd.nfix; ++k) fx.push_back({hd.cell[k], hd.exp[k]});
-        setup(hd.g, hd.smax, hd.goal, fx);
+        setup(hd.g, hd.smax, hd.goal, fx, !memcmp(hd.magic, "ETABLE2", 8));
         if (n != hd.n || uint64_t(st.st_size) != sizeof hd + 2 * n) { close(fd); return false; }
         int fl = MAP_SHARED;
 #ifdef MAP_POPULATE
