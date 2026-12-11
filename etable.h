@@ -27,6 +27,8 @@ struct ETable {
     uint16_t* v = nullptr;
     size_t maplen = 0;
     void* map = nullptr;
+    bool chained = false;
+    const ETable* nx = nullptr;
 
     struct Hdr { char magic[8]; int32_t g, smax, goal, nfix; int8_t cell[16], exp[16]; uint64_t n, sum; };
 
@@ -107,12 +109,30 @@ struct ETable {
 
     double val(uint64_t ix) const { return v[ix] / 65535.0; }
 
+    bool chain(const ETable* o) {
+        bool ok = o->nfree == nfree && o->goal == goal && o->nfix == nfix && o->g >= g;
+        for (int i = 0; ok && i < nfree; ++i) ok = o->free_[i] == free_[i];
+        for (int k = 0; ok && k < nfix; ++k) {
+            bool f = false;
+            for (int j = 0; j < o->nfix; ++j) f |= o->fcell[j] == fcell[k] && o->fexp[j] == fexp[k] + (fcell[k] == goal);
+            ok = f;
+        }
+        if (ok) nx = o;
+        return ok;
+    }
+
+    double gval(Board nb) const {
+        if (!nx) return 1;
+        uint64_t ix; int s;
+        return nx->index(nb, ix, s) && s <= nx->smax ? nx->val(ix) : 0;
+    }
+
     double best(Board x) const {
         double bv = 0;
         for (int d = 0; d < 4; ++d) {
             uint64_t ix;
             int o = classify(x, apply_move(d, x).board, ix);
-            double p = o == 1 ? 1 : o == 2 ? val(ix) : 0;
+            double p = o == 1 ? gval(apply_move(d, x).board) : o == 2 ? val(ix) : 0;
             if (p > bv) bv = p;
         }
         return bv;
@@ -176,6 +196,7 @@ struct ETable {
     bool save(const char* path) const {
         Hdr hd = {};
         memcpy(hd.magic, rk ? "ETABLE2" : "ETABLE1", 8);
+        hd.magic[7] = nx ? 1 : 0;
         hd.g = g; hd.smax = smax; hd.goal = goal; hd.nfix = nfix; hd.n = n; hd.sum = checksum();
         for (int k = 0; k < nfix; ++k) { hd.cell[k] = int8_t(fcell[k]); hd.exp[k] = int8_t(fexp[k]); }
         FILE* f = fopen(path, "wb");
@@ -190,10 +211,11 @@ struct ETable {
         if (fd < 0) return false;
         struct stat st; fstat(fd, &st);
         Hdr hd;
-        if (pread(fd, &hd, sizeof hd, 0) != sizeof hd || (memcmp(hd.magic, "ETABLE1", 8) && memcmp(hd.magic, "ETABLE2", 8))) { close(fd); return false; }
+        if (pread(fd, &hd, sizeof hd, 0) != sizeof hd || (memcmp(hd.magic, "ETABLE1", 7) && memcmp(hd.magic, "ETABLE2", 7))) { close(fd); return false; }
         std::vector<std::pair<int, int>> fx;
         for (int k = 0; k < hd.nfix; ++k) fx.push_back({hd.cell[k], hd.exp[k]});
-        setup(hd.g, hd.smax, hd.goal, fx, !memcmp(hd.magic, "ETABLE2", 8));
+        setup(hd.g, hd.smax, hd.goal, fx, !memcmp(hd.magic, "ETABLE2", 7));
+        chained = hd.magic[7] == 1;
         if (n != hd.n || uint64_t(st.st_size) != sizeof hd + 2 * n) { close(fd); return false; }
         int fl = MAP_SHARED;
 #ifdef MAP_POPULATE
@@ -242,8 +264,9 @@ struct ETable {
             for (int d = 0; d < 4; ++d) {
                 MoveOut m = apply_move(d, b);
                 uint64_t ix;
-                int o = m.moved ? classify(t, sym(m.board, k), ix) : -2;
-                p[d] = o < 0 ? -1 : o == 1 ? 1 : o == 2 ? val(ix) : 0;
+                Board nb = sym(m.board, k);
+                int o = m.moved ? classify(t, nb, ix) : -2;
+                p[d] = o < 0 ? -1 : o == 1 ? gval(nb) : o == 2 ? val(ix) : 0;
                 if (kind) kind[d] = o;
             }
             return true;

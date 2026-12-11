@@ -700,6 +700,8 @@ int main(int argc, char* argv[]) {
             if (g_et.empty()) std::atexit([] { std::fprintf(stderr, "etable moves %llu fallback %llu\n",
                                           (unsigned long long)g_et_moves, (unsigned long long)g_et_fall); });
             g_et.push_back(std::move(e));
+            for (auto& x : g_et) for (auto& y : g_et)
+                if (x != y && x->t.chained && !x->t.nx && x->t.chain(&y->t)) std::fprintf(stderr, "etable g %d chained to g %d\n", x->t.g, y->t.g);
         }
 #endif
         else if (arg("--start-file") && i + 1 < argc) {
@@ -782,6 +784,12 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "solver: --games must be >= 1\n");
         return 1;
     }
+#ifdef TILE16
+    for (auto& e : g_et) if (e->t.chained && !e->t.nx) {
+        std::fprintf(stderr, "solver: chained table g %d needs its next table, add another --etable\n", e->t.g);
+        return 1;
+    }
+#endif
 
 #ifdef TILE16
     if (!mlp_path.empty()) {

@@ -1,5 +1,6 @@
 #include "etable.h"
 #include <cstdio>
+#include <unordered_map>
 
 static int fails = 0;
 static void check(const char* what, double got, double want, double tol = 1e-4) {
@@ -51,6 +52,79 @@ static void ranked_vs_dense(const char* name, int g, int smax, int goal, std::ve
     bool ok = !bad && valid == r.n && io && dio && looked > 0;
     printf("  %-10s dense %llu ranked %llu slots, %llu valid, %llu mismatches, %llu/%d lookups matched, save/load %s  %s\n", name,
            (unsigned long long)d.n, (unsigned long long)r.n, (unsigned long long)valid, (unsigned long long)bad, (unsigned long long)looked, nrand, io && dio ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    fails += !ok;
+}
+
+struct Brute {
+    int g[2], smax[2], goal, nfix = 0, fcell[16], fexp[16];
+    bool chain;
+    std::unordered_map<Board, double> memo[2];
+    bool isfix(int c) const { for (int k = 0; k < nfix; ++k) if (fcell[k] == c) return true; return false; }
+    bool inside(Board a, int st) const {
+        int s = 0;
+        for (int c = 0; c < 16; ++c) if (!isfix(c)) { int e = tile_at(a, c); if (e > g[st]) return false; s += tile_value(e); }
+        return s <= smax[st];
+    }
+    double after(Board a, int st) {
+        auto it = memo[st].find(a);
+        if (it != memo[st].end()) return it->second;
+        int ne = 0; double t = 0;
+        for (int c = 0; c < 16; ++c) {
+            if (tile_at(a, c)) continue;
+            ++ne;
+            for (int w = 1; w <= 2; ++w) {
+                Board x = a | Board(w) << (5 * c);
+                double bv = 0;
+                for (int d = 0; d < 4; ++d) {
+                    Board nb = apply_move(d, x).board;
+                    if (nb == x) continue;
+                    int ch = 0; bool goalmv = false;
+                    for (int k = 0; k < nfix; ++k) if (tile_at(nb, fcell[k]) != tile_at(x, fcell[k])) { ++ch; goalmv = fcell[k] == goal && tile_at(nb, goal) == tile_at(x, goal) + 1; }
+                    double p;
+                    if (ch > 1 || (ch == 1 && !goalmv)) continue;
+                    if (ch) p = st == 0 && chain ? (inside(nb, 1) ? after(nb, 1) : 0) : 1;
+                    else p = inside(nb, st) ? after(nb, st) : 0;
+                    bv = std::max(bv, p);
+                }
+                t += (w == 1 ? 0.9 : 0.1) * bv;
+            }
+        }
+        return memo[st][a] = ne ? t / ne : 0;
+    }
+};
+
+static void chained_vs_brute() {
+    std::vector<std::pair<int, int>> fa = {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {8, 11}, {9, 10}, {10, 9}, {11, 8}, {7, 3}}, fb = fa;
+    fb.back().second = 4;
+    ETable a, b, u;
+    a.setup(3, 24, 7, fa, true); b.setup(4, 48, 7, fb, true); u.setup(3, 24, 7, fa, true);
+    b.build(4); u.build(4);
+    bool lk = a.chain(&b);
+    a.build(4);
+    Brute br; br.chain = true; br.goal = 7; br.g[0] = 3; br.smax[0] = 24; br.g[1] = 4; br.smax[1] = 48;
+    for (auto& f : fa) { br.fcell[br.nfix] = f.first; br.fexp[br.nfix++] = f.second; }
+    br.after(a.base, 0);
+    Brute bu = br; bu.chain = false; bu.memo[0].clear(); bu.memo[1].clear();
+    bu.after(a.base, 0);
+    double md = 0, mu = 0, mb = 0, differ = 0;
+    for (auto& e : br.memo[0]) { double w = a.after(e.first); md = std::max(md, fabs(w - e.second)); differ = std::max(differ, fabs(w - u.after(e.first))); }
+    for (auto& e : br.memo[1]) mb = std::max(mb, fabs(b.after(e.first) - e.second));
+    for (auto& e : bu.memo[0]) mu = std::max(mu, fabs(u.after(e.first) - e.second));
+    ETable bad; bad.setup(3, 24, 7, {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {8, 11}, {9, 10}, {10, 9}, {7, 4}}, true);
+    ETable w2, g2;
+    w2.setup(4, 48, 7, {{0, 13}, {1, 15}, {2, 12}, {3, 14}, {8, 11}, {9, 10}, {10, 9}, {11, 8}, {7, 4}}, true);
+    g2.setup(2, 24, 7, fb, true);
+    bool refused = !a.chain(&bad) && !a.chain(&w2) && !a.chain(&g2) && a.nx == &b;
+    const char* pa = "/tmp/etest_a.bin"; const char* pu = "/tmp/etest_u.bin";
+    ETable la, lu;
+    bool sv = a.save(pa) && u.save(pu) && la.load(pa) && lu.load(pu) && la.chained && !lu.chained;
+    FILE* fu = fopen(pu, "rb"); char mg[8] = {1}; if (fu) { if (fread(mg, 1, 8, fu) != 8) mg[0] = 0; fclose(fu); }
+    sv = sv && mg[7] == 0 && !memcmp(mg, "ETABLE2", 7);
+    remove(pa); remove(pu);
+    bool ok = lk && refused && sv && md < 1e-4 && mb < 1e-4 && mu < 1e-4 && differ > 0.01;
+    printf("  chain A->B: %zu A states, %zu B states, max diff chained %.2g, B %.2g, unchained %.2g, chain moved values by %.3f, mismatch refused %s, flag roundtrip %s  %s\n",
+           br.memo[0].size(), br.memo[1].size(), md, mb, mu, differ, refused ? "ok" : "FAIL", sv ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+    printf("  P(A then B) from empty %.6f, P(A) alone %.6f\n", a.after(a.base), u.after(u.base));
     fails += !ok;
 }
 
@@ -152,6 +226,8 @@ int main() {
     ranked_vs_dense("T(3)", 3, 80, 6, {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {6, 3}, {7, 4}}, 20000);
     ranked_vs_dense("U(4)", 4, 16, 7, {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {7, 4}}, 20000);
     ranked_vs_dense("U(3)", 3, 8, 7, {{0, 14}, {1, 15}, {2, 12}, {3, 13}, {7, 3}}, 20000);
+    puts("chained tables vs brute force");
+    chained_vs_brute();
     printf(fails ? "etable: %d FAILED\n" : "etable: all ok\n", fails);
     return fails != 0;
 }
