@@ -9,6 +9,7 @@ enum Dir : int { UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3 };
 inline constexpr const char* DIR_NAME[4] = {"up", "down", "left", "right"};
 inline constexpr char DIR_CHAR[4] = {'U', 'D', 'L', 'R'};
 
+// a board is 16 exponents packed 4 bits each
 inline int   tile_at(Board b, int i)          { return int((b >> (i * 4)) & 0xF); }
 inline Board with_tile(Board b, int i, int e) { return (b & ~(Board(0xF) << (i * 4))) | (Board(e) << (i * 4)); }
 inline int   tile_value(int e)                { return e ? 1 << e : 0; }
@@ -17,6 +18,7 @@ inline uint16_t reverse_row(uint16_t r) {
     return uint16_t((r >> 12) | ((r >> 4) & 0x00F0) | ((r << 4) & 0x0F00) | (r << 12));
 }
 
+// bit trick from nneonneo's 2048-ai
 inline Board transpose(Board x) {
     Board a1 = x & 0xF0F00F0FF0F00F0FULL;
     Board a2 = x & 0x0000F0F00000F0F0ULL;
@@ -41,6 +43,7 @@ inline Board    col_down [65536];
 inline uint32_t row_score[65536];
 }
 
+// every possible row is solved once here
 inline void init_tables() {
     static bool done = false;
     if (done) return;
@@ -99,6 +102,7 @@ inline Board slide_right(Board b) {
          | (Board(detail::row_right[(b >> 48) & 0xFFFF]) << 48);
 }
 
+// takes an already transposed board
 inline Board slide_up_t(Board t) {
     return  (detail::col_up[(t >>  0) & 0xFFFF] <<  0)
          |  (detail::col_up[(t >> 16) & 0xFFFF] <<  4)
@@ -177,6 +181,7 @@ inline std::mt19937_64& rng() {
 inline void     seed_rng(uint64_t s) { rng().seed(s); }
 inline uint64_t rand64()             { return rng()(); }
 
+// avoids a divide on every spawn
 inline uint64_t mod_small(uint64_t r, int n) {
     switch (n) {
         case 1:  return 0;

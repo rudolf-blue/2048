@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <vector>
 
+// exact win odds for a fixed corner of the endgame
 struct ETable {
     int g = 0, smax = 0, goal = -1, nfix = 0, nfree = 0;
     int fcell[16], fexp[16], free_[16];

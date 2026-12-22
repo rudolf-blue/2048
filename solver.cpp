@@ -865,7 +865,7 @@ int main(int argc, char* argv[]) {
             std::fprintf(stderr, "solver: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "solver: %s, falling back to the heuristic evaluator\n"
+        std::fprintf(stderr, "solver: %s: falling back to the heuristic evaluator\n"
                              "        train a network with:  make train && ./train --games 50000\n",
                      err.c_str());
         dispatch(heur::Evaluator{}, o, "heuristic (untrained)");

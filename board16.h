@@ -9,6 +9,7 @@ enum Dir : int { UP = 0, DOWN = 1, LEFT = 2, RIGHT = 3 };
 inline constexpr const char* DIR_NAME[4] = {"up", "down", "left", "right"};
 inline constexpr char DIR_CHAR[4] = {'U', 'D', 'L', 'R'};
 
+// 5 bits per cell so 65536 fits
 inline constexpr int   CELL_BITS = 5;
 inline constexpr int   CELL_MASK = 0x1F;
 inline constexpr int   MAX_EXP   = 16;
@@ -31,6 +32,7 @@ inline uint32_t* row_right = nullptr;
 inline uint32_t* row_score = nullptr;
 }
 
+// same tables as board.h but 2^20 rows
 inline void init_tables() {
     static bool done = false;
     if (done) return;

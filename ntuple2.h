@@ -1,4 +1,5 @@
 #pragma once
+// same net again with a different shape
 #include "ntuple.h"
 
 #undef NTUPLE_H

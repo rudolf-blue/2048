@@ -296,7 +296,7 @@ static int run_interactive(const Options& o) {
         if (net->load(o.weights, &err)) {
             use_ntuple = true;
         } else {
-            std::fprintf(stderr, "2048: %s, falling back to the heuristic evaluator\n", err.c_str());
+            std::fprintf(stderr, "2048: %s: falling back to the heuristic evaluator\n", err.c_str());
             net.reset();
         }
     }
@@ -441,7 +441,7 @@ quit:
 
 static void print_usage(const char* argv0) {
     std::printf(
-        "2048, interactive terminal game, with an expectimax hint and autoplay.\n\n"
+        "2048: interactive terminal game, with an expectimax hint and autoplay.\n\n"
         "usage: %s [options]\n"
         "  (no options)      play with the arrow keys or WASD\n"
         "  --headless        emit the S/GAMEOVER training protocol instead of playing\n"

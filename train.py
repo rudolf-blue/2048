@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# trains the dense net that mlp.h loads
 
 import argparse
 import glob
@@ -81,7 +82,7 @@ def generate(args):
                   f"({total} total, {time.time()-t0:.0f}s)", flush=True)
 
     if total == 0:
-        print("generated nothing, leaving any existing dataset untouched", flush=True)
+        print("generated nothing: leaving any existing dataset untouched", flush=True)
         shutil.rmtree(staging, ignore_errors=True)
         return
     if out.exists():
@@ -152,7 +153,7 @@ def export_mlp(model, path):
         for lin in layers:
             f.write(lin.weight.detach().cpu().numpy().astype(np.float32).tobytes())
             f.write(lin.bias.detach().cpu().numpy().astype(np.float32).tobytes())
-    print(f"exported {path} ({Path(path).stat().st_size/1024:.0f} KB), "
+    print(f"exported {path} ({Path(path).stat().st_size/1024:.0f} KB): "
           f"run with ./solver --mlp {path}", flush=True)
 
 
@@ -179,7 +180,7 @@ def train(args):
 
     shards = sorted(glob.glob(str(Path(args.data) / "shard_*.npz")))
     if not shards:
-        log(f"no shards in {args.data}, run `generate` first")
+        log(f"no shards in {args.data}: run `generate` first")
         sys.exit(1)
 
     boards, targets = [], []

@@ -57,7 +57,7 @@ inline constexpr Palette PALETTES[] = {
     {"classic", "warm grey through amber to violet",
      {236, 250, 223, 215, 209, 203, 196, 227, 226, 220, 214, 208,  99,  63,  33,  27},
      {236, 235, 235, 235, 235, 231, 231, 235, 235, 235, 235, 231, 231, 231, 231, 231}},
-    {"mono",    "greyscale, monotonic, prints and reads anywhere",
+    {"mono",    "greyscale, monotonic: prints and reads anywhere",
      {232, 255, 253, 252, 250, 249, 247, 246, 244, 243, 241, 240, 239, 238, 237, 236},
      {232, 232, 232, 232, 232, 232, 232, 232, 232, 255, 255, 255, 255, 255, 255, 255}},
     {"ocean",   "teal shallows to deep blue",

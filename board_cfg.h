@@ -5,6 +5,7 @@
 #include "board.h"
 #endif
 
+// halves the tiles above the biggest gap so the net sees a familiar board
 inline Board downgrade(Board b, int min_exp, bool low = false) {
     int mx = max_exp(b);
     if (mx < min_exp) return b;

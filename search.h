@@ -16,6 +16,7 @@
 #ifndef TILE16
 namespace heur {
 
+// weights from nneonneo's 2048-ai
 constexpr float LOST_PENALTY  = 200000.0f;
 constexpr float EMPTY_WEIGHT  = 270.0f;
 constexpr float MERGES_WEIGHT = 700.0f;
@@ -198,6 +199,7 @@ private:
         return std::max(leaf_floor, ev_.value(b)) - pen;
     }
 
+    // big tile stuck behind a full edge row
     bool layout_bad(Board b) const {
         int e[16], mx = 0, p = 0, nmx = 0;
         for (int i = 0; i < 16; ++i) {
@@ -222,6 +224,7 @@ private:
         return (layout_mask & 2) && lo[1] > 0 && lo[1] < far;
     }
 
+    // top two tiles not touching
     static bool top_apart(Board b) {
         const int mx = max_exp(b);
         int p = 0; unsigned second = 0;
@@ -243,11 +246,10 @@ private:
     };
 #ifndef TILE16
     static_assert(sizeof(Entry) == 16,
-                  "is_max is meant to land in Entry's existing alignment "
-                  "padding; if this fires, the padding assumption above no "
-                  "longer holds on this target and tt-max is no longer free");
+                  "Entry should stay 16 bytes");
 #endif
 
+    // keeps max and chance nodes apart in the table
     static constexpr Board kMaxNodeSalt = 0xBF58476D1CE4E5B9ULL;
 
     const Eval& ev_;
@@ -295,6 +297,7 @@ private:
         return size_t(h);
     }
 
+    // chance node
     float expect(Board b, int depth, float cprob) {
         const float cut = ext_empty && board_popcount(empty_mask(b)) <= ext_empty ? ext_cut : cutoff;
         if (depth <= 0 || cprob < cut) {
@@ -396,6 +399,7 @@ private:
         target->depth = uint8_t(depth); target->is_max = true;
     }
 
+    // player node
     float max_node(Board b, int depth, float cprob) {
         size_t bucket = 0;
         if (tt_max_) {

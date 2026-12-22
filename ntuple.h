@@ -59,6 +59,7 @@ constexpr size_t TABLE_SIZE = size_t(1) << (4 * PATTERN_LEN);
 constexpr size_t STAGE_SIZE = size_t(N_PATTERNS) * TABLE_SIZE;
 constexpr int N_FEATURES  = N_PATTERNS * N_SYMMETRY;
 
+// first stage covers everything below 2048
 constexpr int STAGE_BASE_EXP = 11;
 
 #ifdef NTUPLE_SUM_STAGE
@@ -127,6 +128,7 @@ namespace orbit {
 
 struct SymTable { int m[N_SYMMETRY][16]; };
 
+// 4 rotations x mirror
 constexpr SymTable dihedral() {
     SymTable s{};
     int i = 0;
@@ -181,9 +183,7 @@ constexpr bool all_windows_distinct() {
 }
 
 static_assert(orbit::all_windows_distinct(),
-              "two windows in PATTERNS are dihedral images of one another (or a "
-              "window repeats a cell): under the 8-symmetry expansion they index "
-              "the identical feature set, so one of them is pure dead weight");
+              "duplicate window in PATTERNS");
 
 struct Network {
     struct TcPair { float net, abs; };
@@ -214,6 +214,7 @@ struct Network {
         for (auto& u : stage_updates) u.store(0);
     }
 
+    // tc = per weight learning rates
     void enable_tc() {
         if (train_stage >= 0) tc_off = size_t(train_stage) * STAGE_SIZE;
         tc_acc.assign(train_stage >= 0 ? STAGE_SIZE : w.size(), TcPair{0.0f, 0.0f});
@@ -379,6 +380,7 @@ struct Network {
     }
 #endif
 
+    // value() depends on this order
     void check_fast_symmetries() const {
         Board marker = 0;
 #ifdef TILE16
@@ -395,7 +397,7 @@ struct Network {
                 if (got[p][q] != index(marker, p, q)) {
                     std::fprintf(stderr,
                                  "ntuple: symmetry table mismatch at p=%d q=%d "
-                                 "(%u vs %u), the fast path in value() assumes the "
+                                 "(%u vs %u): the fast path in value() assumes the "
                                  "q ordering built by build_symmetries()\n",
                                  p, q, got[p][q], index(marker, p, q));
                     std::abort();
@@ -410,6 +412,7 @@ struct Network {
         for (int q = 0; q < N_SYMMETRY; ++q) out[q] = window<P>(sb[q]);
     }
 
+    // a new stage starts from the one below it
     inline void ensure_seeded(int st) {
         if (stage_updates[st].load(std::memory_order_acquire) != 0) return;
         if (stage_updates[st].fetch_add(1, std::memory_order_acq_rel) == 0 && st > 0)
@@ -430,6 +433,7 @@ struct Network {
         update_raw(b, st, error, alpha);
     }
 
+    // stochastic rounding so tiny updates are not lost
     static float add_sr(float w, float d) {
         static std::atomic<uint64_t> seeds{1};
         thread_local uint64_t s = 0x9e3779b97f4a7c15ull * seeds.fetch_add(1);
@@ -449,6 +453,7 @@ struct Network {
         symmetries(b, sb);
         fill_windows(sb, &idx[0][0], std::make_index_sequence<N_PATTERNS>{});
 
+        // symmetric boards hit the same weight more than once
         int coeff_sq = 0;
         for (int p = 0; p < N_PATTERNS; ++p) {
             for (int q = 0; q < N_SYMMETRY; ++q)

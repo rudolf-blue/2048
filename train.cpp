@@ -71,6 +71,7 @@ static constexpr double MAX_SANE_WEIGHT = 1e7;
 
 static constexpr double HARD_DIVERGENCE = 1e12;
 
+// catches a diverging run before it overwrites a good file
 static bool weights_sane(const ntuple::Network& net, double* worst = nullptr,
                          size_t stride = 1, uint64_t* over = nullptr) {
     double mx = 0.0;
@@ -288,19 +289,19 @@ int main(int argc, char* argv[]) {
                     break;
                 case ntuple::Network::TcLoad::Absent:
                     warm = true;
-                    std::printf("no accumulator sidecar at %s, TC starts from zero "
+                    std::printf("no accumulator sidecar at %s: TC starts from zero "
                                 "(first update per weight damped to %.2f, full step after)\n",
                                 tcp.c_str(), net.resume_rate);
                     break;
                 case ntuple::Network::TcLoad::Rejected:
                     warm = true;
-                    std::fprintf(stderr, "train: ignoring accumulator sidecar (%s), "
+                    std::fprintf(stderr, "train: ignoring accumulator sidecar (%s): "
                                          "starting them from zero\n", tcerr.c_str());
                     break;
                 }
             }
         } else {
-            std::printf("could not resume (%s), starting from zero\n", err.c_str());
+            std::printf("could not resume (%s): starting from zero\n", err.c_str());
         }
     }
 
@@ -449,7 +450,7 @@ int main(int argc, char* argv[]) {
 
             BestMove cur = pick(s);
             if (cur.dir < 0) {
-                std::fprintf(stderr, "\ntrain: no legal move on a fresh board, the "
+                std::fprintf(stderr, "\ntrain: no legal move on a fresh board: the "
                                      "evaluator has gone non-finite; stopping\n");
                 abort_flag.store(true, std::memory_order_relaxed);
                 return;
@@ -527,7 +528,7 @@ int main(int argc, char* argv[]) {
                 uint64_t over = 0;
                 if (!weights_sane(net, &worst, 1, &over)) {
                     std::fprintf(stderr, "\ntrain: weights diverged (max |w| = %.3g, %llu past the "
-                                         "sane bound), stopping without overwriting %s\n",
+                                         "sane bound): stopping without overwriting %s\n",
                                  worst, (unsigned long long)over, out_path.c_str());
                     abort_flag.store(true, std::memory_order_relaxed);
                     return;
@@ -593,7 +594,7 @@ int main(int argc, char* argv[]) {
                         : past_bound                 ? "weights past the sane bound (the distribution is inflating)"
                                                      : "a worker aborted";
         std::fprintf(stderr,
-                     "\ntrain: %s, %llu non-finite, max |w| = %.3g.\n"
+                     "\ntrain: %s: %llu non-finite, max |w| = %.3g.\n"
                      "       NOT overwriting %s; the last good checkpoint is preserved.\n"
                      "       Lower --alpha or the thread count. netscan.py on the last few\n"
                      "       snapshots will show whether mean |w| has been climbing.\n",
@@ -610,7 +611,7 @@ int main(int argc, char* argv[]) {
         if (net.save_tc(tcp))
             std::printf("accumulators   %s (%.0f MB)\n", tcp.c_str(), tc_mb);
         else
-            std::fprintf(stderr, "train: failed to write %s, the weights are safe, "
+            std::fprintf(stderr, "train: failed to write %s: the weights are safe, "
                                  "the next resume just starts TC from zero\n", tcp.c_str());
     }
 
