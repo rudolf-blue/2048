@@ -10,3 +10,5 @@ tests/test_*
 data/
 .DS_Store
 __pycache__/
+logs/
+runs/
